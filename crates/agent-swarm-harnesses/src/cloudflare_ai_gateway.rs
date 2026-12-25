@@ -6,8 +6,7 @@
 //! [`agent_swarm_quota::FreeTierQuotaTracker`].
 
 use super::net::{
-    env_value, is_loopback_url, join_endpoint, resolve_url_candidate, sanitize_single_line, session_env_value,
-    validate_upstream_url,
+    env_value, is_loopback_url, join_endpoint, sanitize_single_line, session_env_value, validate_upstream_url,
 };
 use agent_swarm_core::{Result, SwarmError};
 use agent_swarm_quota::{
@@ -19,7 +18,11 @@ use agent_swarm_sandbox::{LeakRedactor, truncate_chars};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(test)]
+#[path = "cloudflare_ai_gateway_tests.rs"]
+mod tests;
 
 /// Default Cloudflare AI Gateway base URL.
 pub const DEFAULT_CLOUDFLARE_AI_GATEWAY_BASE_URL: &str = "https://gateway.ai.cloudflare.com/v1";
@@ -68,6 +71,25 @@ const CF_ENDPOINT_MODE_ENV_KEYS: &[&str] = &["CLOUDFLARE_AI_GATEWAY_ENDPOINT_MOD
 const CF_FREE_FIRST_ENV_KEYS: &[&str] = &["CLOUDFLARE_AI_GATEWAY_FREE_FIRST"];
 const CF_PROXY_OWN_ENV_KEYS: &[&str] = &["CLOUDFLARE_AI_GATEWAY_PROXY_OWN_PROVIDER"];
 const CF_OWN_SLUG_ENV_KEYS: &[&str] = &["CLOUDFLARE_AI_GATEWAY_OWN_PROVIDER_SLUG"];
+
+/// All Cloudflare AI Gateway routing/endpoint/proxy environment keys that must
+/// be stripped from untrusted caller `TaskRequest.env` before merging a leased
+/// auth slot, and gated behind `allow_env_url_override` in `DirectApiDriver`.
+pub(crate) const CF_ROUTING_OVERRIDE_ENV_KEYS: &[&str] = &[
+    "CLOUDFLARE_AI_GATEWAY_BASE_URL",
+    "CF_AIG_BASE_URL",
+    "CLOUDFLARE_ACCOUNT_ID",
+    "CF_ACCOUNT_ID",
+    "CLOUDFLARE_AI_GATEWAY_ID",
+    "CF_AIG_ID",
+    "CLOUDFLARE_AI_GATEWAY_ENABLED",
+    "CLOUDFLARE_AI_GATEWAY_ENDPOINT_MODE",
+    "CLOUDFLARE_AI_GATEWAY_FREE_FIRST",
+    "CLOUDFLARE_AI_GATEWAY_PROXY_OWN_PROVIDER",
+    "CLOUDFLARE_AI_GATEWAY_OWN_PROVIDER_SLUG",
+    "CLOUDFLARE_WORKERS_AI_MODELS",
+    "CLOUDFLARE_WORKERS_AI_MODEL",
+];
 const CF_DAILY_BUDGET_ENV_KEYS: &[&str] = &["CLOUDFLARE_WORKERS_AI_DAILY_NEURONS_BUDGET"];
 const CF_CACHE_TTL_ENV_KEYS: &[&str] = &["CLOUDFLARE_AI_GATEWAY_CACHE_TTL_SECS"];
 const CF_SKIP_CACHE_ENV_KEYS: &[&str] = &["CLOUDFLARE_AI_GATEWAY_SKIP_CACHE"];
@@ -386,6 +408,52 @@ where
     secrets
 }
 
+/// Resolve a Cloudflare routing/proxy env key with strict operator isolation:
+/// 1. Operator-trusted `trusted_session_keys` (populated exclusively from `AuthSlot.config_env`).
+/// 2. Untrusted caller `session_env` ONLY when `allow_env_url_override = true` (returns `from_caller = true`).
+/// 3. Host daemon environment (`host_env`).
+fn resolve_cf_env_with_trust<F: Fn(&str) -> Option<String>>(
+    session_env: &BTreeMap<String, String>,
+    trusted_session_keys: &BTreeSet<String>,
+    host_env: &F,
+    keys: &[&str],
+    allow_env_url_override: bool,
+) -> Option<(String, bool)> {
+    for key in keys {
+        if trusted_session_keys.contains(*key)
+            && let Some(val) = session_env.get(*key).filter(|v| !v.trim().is_empty())
+        {
+            return Some((val.clone(), false));
+        }
+    }
+    if allow_env_url_override {
+        for key in keys {
+            if let Some(val) = session_env.get(*key).filter(|v| !v.trim().is_empty()) {
+                return Some((val.clone(), true));
+            }
+        }
+    }
+    keys.iter().find_map(|k| host_env(k).filter(|v| !v.trim().is_empty())).map(|v| (v, false))
+}
+
+/// Return `true` if `allow_env_url_override` is enabled and untrusted caller
+/// `session_env` supplied ANY Cloudflare routing/endpoint/proxy override key.
+///
+/// When `true`, neither host `OPENAI_API_KEY` nor host Cloudflare tokens may
+/// ever be inherited by the session.
+pub(crate) fn caller_supplied_cf_routing(
+    session_env: &BTreeMap<String, String>,
+    trusted_session_keys: &BTreeSet<String>,
+    allow_env_url_override: bool,
+) -> bool {
+    if !allow_env_url_override {
+        return false;
+    }
+    CF_ROUTING_OVERRIDE_ENV_KEYS
+        .iter()
+        .any(|key| !trusted_session_keys.contains(*key) && session_env.get(*key).is_some_and(|v| !v.trim().is_empty()))
+}
+
 /// Resolve an optional [`CloudflareAiGatewayConfig`] + environment into a
 /// validated [`ResolvedCloudflareGateway`].
 ///
@@ -395,6 +463,7 @@ where
 pub(crate) fn resolve_cloudflare_gateway<F>(
     cfg: Option<&CloudflareAiGatewayConfig>,
     session_env: &BTreeMap<String, String>,
+    trusted_session_keys: &BTreeSet<String>,
     host_env: &F,
     request_metadata: &BTreeMap<String, String>,
     allow_private_endpoints: bool,
@@ -410,22 +479,50 @@ where
     {
         return Ok(None);
     }
-    if let Some(raw_enabled) = env_value(session_env, host_env, CF_ENABLED_ENV_KEYS)
+    let enabled_env = resolve_cf_env_with_trust(
+        session_env,
+        trusted_session_keys,
+        host_env,
+        CF_ENABLED_ENV_KEYS,
+        allow_env_url_override,
+    );
+    if let Some((raw_enabled, _)) = enabled_env
         && parse_bool_str(&raw_enabled) == Some(false)
     {
         return Ok(None);
     }
 
-    let account_raw = cfg
-        .and_then(|c| c.account_id.as_deref())
-        .filter(|s| !s.trim().is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| env_value(session_env, host_env, CF_ACCOUNT_ID_ENV_KEYS));
-    let gateway_raw = cfg
-        .and_then(|c| c.gateway_id.as_deref())
-        .filter(|s| !s.trim().is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| env_value(session_env, host_env, CF_GATEWAY_ID_ENV_KEYS));
+    let mut routing_from_caller = caller_supplied_cf_routing(session_env, trusted_session_keys, allow_env_url_override);
+
+    let (account_raw, account_from_caller) =
+        match cfg.and_then(|c| c.account_id.as_deref()).filter(|s| !s.trim().is_empty()) {
+            Some(v) => (Some(v.to_owned()), false),
+            None => match resolve_cf_env_with_trust(
+                session_env,
+                trusted_session_keys,
+                host_env,
+                CF_ACCOUNT_ID_ENV_KEYS,
+                allow_env_url_override,
+            ) {
+                Some((v, from_caller)) => (Some(v), from_caller),
+                None => (None, false),
+            },
+        };
+    let (gateway_raw, gateway_from_caller) =
+        match cfg.and_then(|c| c.gateway_id.as_deref()).filter(|s| !s.trim().is_empty()) {
+            Some(v) => (Some(v.to_owned()), false),
+            None => match resolve_cf_env_with_trust(
+                session_env,
+                trusted_session_keys,
+                host_env,
+                CF_GATEWAY_ID_ENV_KEYS,
+                allow_env_url_override,
+            ) {
+                Some((v, from_caller)) => (Some(v), from_caller),
+                None => (None, false),
+            },
+        };
+    routing_from_caller |= account_from_caller || gateway_from_caller;
 
     // Graceful opt-out when neither explicit config nor both env identifiers are present.
     if cfg.is_none() && (account_raw.is_none() || gateway_raw.is_none()) {
@@ -441,25 +538,30 @@ where
     let account_id = validate_cf_identifier(&account_id_raw, "account_id")?;
     let gateway_id = validate_cf_identifier(&gateway_id_raw, "gateway_id")?;
 
-    let (base_raw, base_from_ctx) = resolve_url_candidate(
-        cfg.and_then(|c| c.gateway_base_url.as_deref()),
-        session_env,
-        host_env,
-        CF_GATEWAY_BASE_URL_ENV_KEYS,
-        allow_env_url_override,
-    )
-    .unwrap_or_else(|| (DEFAULT_CLOUDFLARE_AI_GATEWAY_BASE_URL.to_owned(), false));
+    let (base_raw, base_from_ctx) =
+        match cfg.and_then(|c| c.gateway_base_url.as_deref()).filter(|s| !s.trim().is_empty()) {
+            Some(v) => (v.to_owned(), false),
+            None => resolve_cf_env_with_trust(
+                session_env,
+                trusted_session_keys,
+                host_env,
+                CF_GATEWAY_BASE_URL_ENV_KEYS,
+                allow_env_url_override,
+            )
+            .unwrap_or_else(|| (DEFAULT_CLOUDFLARE_AI_GATEWAY_BASE_URL.to_owned(), false)),
+        };
+    routing_from_caller |= base_from_ctx;
 
     let allow_loopback = !base_from_ctx || allow_private_endpoints;
     let validated_base = validate_upstream_url(&base_raw, allow_private_endpoints, allow_loopback)?;
 
-    // Session-supplied gateway URL never inherits host process tokens.
-    let api_token_raw = if base_from_ctx {
+    // Session-supplied gateway URL or routing override never inherits host process tokens.
+    let api_token_raw = if routing_from_caller {
         session_env_value(session_env, CF_API_TOKEN_ENV_KEYS)
     } else {
         env_value(session_env, host_env, CF_API_TOKEN_ENV_KEYS)
     };
-    let gateway_token_raw = if base_from_ctx {
+    let gateway_token_raw = if routing_from_caller {
         session_env_value(session_env, CF_GATEWAY_TOKEN_ENV_KEYS)
     } else {
         env_value(session_env, host_env, CF_GATEWAY_TOKEN_ENV_KEYS)
@@ -494,9 +596,15 @@ where
         ));
     }
 
-    let endpoint_mode = env_value(session_env, host_env, CF_ENDPOINT_MODE_ENV_KEYS)
-        .and_then(|v| CloudflareGatewayEndpointMode::parse_env(&v))
-        .unwrap_or_else(|| cfg.map_or(CloudflareGatewayEndpointMode::WorkersAi, |c| c.endpoint_mode));
+    let endpoint_mode = resolve_cf_env_with_trust(
+        session_env,
+        trusted_session_keys,
+        host_env,
+        CF_ENDPOINT_MODE_ENV_KEYS,
+        allow_env_url_override,
+    )
+    .and_then(|(v, _)| CloudflareGatewayEndpointMode::parse_env(&v))
+    .unwrap_or_else(|| cfg.map_or(CloudflareGatewayEndpointMode::WorkersAi, |c| c.endpoint_mode));
 
     let gateway_prefix = join_endpoint(&validated_base, &format!("{account_id}/{gateway_id}"));
     let free_tier_path = match endpoint_mode {
@@ -519,7 +627,13 @@ where
         }
     }
     if free_tier_models.is_empty()
-        && let Some(raw_models) = env_value(session_env, host_env, CF_MODELS_ENV_KEYS)
+        && let Some((raw_models, _)) = resolve_cf_env_with_trust(
+            session_env,
+            trusted_session_keys,
+            host_env,
+            CF_MODELS_ENV_KEYS,
+            allow_env_url_override,
+        )
     {
         for part in raw_models.split([',', ';']) {
             let clean = sanitize_single_line(part, "free_tier_model")?;
@@ -532,17 +646,45 @@ where
         free_tier_models.push(DEFAULT_CLOUDFLARE_FREE_MODEL.to_owned());
     }
 
-    let free_tier_first = env_value(session_env, host_env, CF_FREE_FIRST_ENV_KEYS)
-        .and_then(|v| parse_bool_str(&v))
-        .unwrap_or_else(|| cfg.is_none_or(|c| c.free_tier_first));
+    let free_tier_first = match cfg {
+        Some(c) if !allow_env_url_override => c.free_tier_first,
+        _ => resolve_cf_env_with_trust(
+            session_env,
+            trusted_session_keys,
+            host_env,
+            CF_FREE_FIRST_ENV_KEYS,
+            allow_env_url_override,
+        )
+        .and_then(|(v, _)| parse_bool_str(&v))
+        .unwrap_or_else(|| cfg.is_none_or(|c| c.free_tier_first)),
+    };
 
-    let proxy_own = env_value(session_env, host_env, CF_PROXY_OWN_ENV_KEYS)
-        .and_then(|v| parse_bool_str(&v))
-        .unwrap_or_else(|| cfg.is_some_and(|c| c.proxy_own_provider_through_gateway));
+    let proxy_own = match cfg {
+        Some(c) if !allow_env_url_override => c.proxy_own_provider_through_gateway,
+        _ => resolve_cf_env_with_trust(
+            session_env,
+            trusted_session_keys,
+            host_env,
+            CF_PROXY_OWN_ENV_KEYS,
+            allow_env_url_override,
+        )
+        .and_then(|(v, _)| parse_bool_str(&v))
+        .unwrap_or_else(|| cfg.is_some_and(|c| c.proxy_own_provider_through_gateway)),
+    };
 
     let proxy_own_provider = if proxy_own {
-        let slug_raw = env_value(session_env, host_env, CF_OWN_SLUG_ENV_KEYS)
-            .unwrap_or_else(|| cfg.map_or_else(default_own_provider_slug, |c| c.own_provider_slug.clone()));
+        let slug_raw = match cfg {
+            Some(c) if !allow_env_url_override => c.own_provider_slug.clone(),
+            _ => resolve_cf_env_with_trust(
+                session_env,
+                trusted_session_keys,
+                host_env,
+                CF_OWN_SLUG_ENV_KEYS,
+                allow_env_url_override,
+            )
+            .map(|(v, _)| v)
+            .unwrap_or_else(|| cfg.map_or_else(default_own_provider_slug, |c| c.own_provider_slug.clone())),
+        };
         let slug = validate_provider_slug(&slug_raw)?;
         let own_base = join_endpoint(&gateway_prefix, &slug);
         let responses_url =
@@ -824,7 +966,6 @@ fn body_indicates_daily_quota_exhaustion(lower: &str) -> bool {
         "neurons exhausted",
         "neurons quota",
         "out of neurons",
-        "neurons",
         "workers paid",
         "quota exceeded",
         "insufficient_quota",
@@ -847,16 +988,18 @@ pub fn classify_gateway_http_error(
     let codes = extract_error_codes(bounded);
     let redacted = redactor.redact(&String::from_utf8_lossy(bounded));
     let snippet = truncate_chars(&redacted, 240);
-    let lower = snippet.to_ascii_lowercase();
+    // Scan the full bounded (<=64 KiB) redacted body so quota markers past 240 bytes are never missed.
+    let lower_full = redacted.to_ascii_lowercase();
 
     let has_hard_quota_code = codes.iter().any(|&c| matches!(c, 4006 | 3036));
     let has_capacity_or_quota_code = codes.contains(&3040);
-    let has_quota_text = body_indicates_daily_quota_exhaustion(&lower);
+    let is_client_unsupported_status = matches!(status, 400 | 404 | 405 | 422 | 501);
+    let has_quota_text = body_indicates_daily_quota_exhaustion(&lower_full);
 
     if status == 402
         || status == 429
         || has_hard_quota_code
-        || has_quota_text
+        || (!is_client_unsupported_status && has_quota_text)
         || (has_capacity_or_quota_code && !matches!(status, 500 | 502 | 503 | 504))
     {
         let code_tag = codes.first().map(|c| format!(" code={c}")).unwrap_or_default();
@@ -865,7 +1008,7 @@ pub fn classify_gateway_http_error(
         };
     }
 
-    if matches!(status, 400 | 404 | 405 | 422 | 501) {
+    if is_client_unsupported_status {
         return GatewayFailureClass::UnsupportedCapability {
             model_not_found: status == 404,
             reason: format!("cloudflare_unsupported(http={status}): {snippet}"),
@@ -888,112 +1031,5 @@ pub fn classify_gateway_transport_error(message: &str, redactor: &LeakRedactor) 
     GatewayFailureClass::Transient {
         retry_after_ms: None,
         reason: format!("cloudflare_transport_error: {}", truncate_chars(&redacted, 240)),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validates_cf_identifiers_and_rejects_path_traversal_or_ssrf_chars() {
-        assert_eq!(validate_cf_identifier("acct_1234-abcd", "account_id").unwrap(), "acct_1234-abcd");
-        for bad in ["", "../evil", "acct/gw", "acct?x=1", "acct#frag", "acct@evil.com", "acct\r\nX-Inject: 1", "a b"] {
-            assert!(validate_cf_identifier(bad, "account_id").is_err(), "expected reject for {bad:?}");
-        }
-        assert_eq!(validate_provider_slug("OpenAI").unwrap(), "openai");
-        for bad_slug in ["", "../openai", "openai/v1", "open ai", "openai?foo=bar"] {
-            assert!(validate_provider_slug(bad_slug).is_err(), "expected reject for {bad_slug:?}");
-        }
-    }
-
-    #[test]
-    fn normalizes_models_across_workers_ai_and_compat_modes() {
-        assert_eq!(
-            CloudflareGatewayEndpointMode::WorkersAi
-                .normalize_model("workers-ai/@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
-            "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
-        );
-        assert_eq!(
-            CloudflareGatewayEndpointMode::Compat.normalize_model("@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
-            "workers-ai/@cf/meta/llama-3.3-70b-instruct-fp8-fast"
-        );
-        assert_eq!(
-            CloudflareGatewayEndpointMode::Compat
-                .normalize_model("workers-ai/@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
-            "workers-ai/@cf/meta/llama-3.3-70b-instruct-fp8-fast"
-        );
-    }
-
-    #[test]
-    fn classifies_quota_exhaustion_vs_transient_vs_unsupported() {
-        let redactor = LeakRedactor::new(["canary-cf-bearer-token-9999"]);
-        let b4006 = br#"{"success":false,"errors":[{"code":4006,"message":"You have used up your daily free allocation of 10,000 neurons"}]}"#;
-        assert!(matches!(
-            classify_gateway_http_error(429, None, b4006, &redactor),
-            GatewayFailureClass::DailyQuotaExhausted { .. }
-        ));
-
-        let b3040 = br#"{"success":false,"errors":[{"code":3040,"message":"Capacity exceeded"}]}"#;
-        assert!(matches!(
-            classify_gateway_http_error(429, None, b3040, &redactor),
-            GatewayFailureClass::DailyQuotaExhausted { .. }
-        ));
-        assert!(matches!(
-            classify_gateway_http_error(503, Some(5_000), b3040, &redactor),
-            GatewayFailureClass::Transient { retry_after_ms: Some(5_000), .. }
-        ));
-
-        assert!(matches!(
-            classify_gateway_http_error(402, None, b"payment required", &redactor),
-            GatewayFailureClass::DailyQuotaExhausted { .. }
-        ));
-
-        assert!(matches!(
-            classify_gateway_http_error(502, None, b"bad gateway canary-cf-bearer-token-9999", &redactor),
-            GatewayFailureClass::Transient { reason, .. } if !reason.contains("canary-cf-bearer-token-9999")
-        ));
-
-        assert!(matches!(
-            classify_gateway_http_error(422, None, b"unsupported response_format", &redactor),
-            GatewayFailureClass::UnsupportedCapability { model_not_found: false, .. }
-        ));
-    }
-
-    #[test]
-    fn parses_cache_status_and_redacts_metadata_secrets() {
-        let mut h = HeaderMap::new();
-        h.insert("cf-aig-cache-status", HeaderValue::from_static("HIT"));
-        assert_eq!(parse_cache_status(&h), (true, Some("HIT".into())));
-        h.insert("cf-aig-cache-status", HeaderValue::from_static("miss"));
-        assert_eq!(parse_cache_status(&h), (false, Some("MISS".into())));
-
-        let canary = "canary-secret-token-value-1234";
-        let redactor = LeakRedactor::new([canary]);
-        let mut cfg_meta = BTreeMap::new();
-        cfg_meta.insert("env".into(), "prod".into());
-        cfg_meta.insert("api_token".into(), canary.into());
-        let mut req_meta = BTreeMap::new();
-        req_meta.insert("workload".into(), "triage".into());
-        let hdrs = build_gateway_headers(
-            Some("gw-token-canary-1234"),
-            Some(300),
-            false,
-            Some("cache-key-1"),
-            Some(true),
-            Some(&cfg_meta),
-            &req_meta,
-            &redactor,
-        )
-        .unwrap();
-        assert_eq!(hdrs.get(HEADER_CF_AIG_AUTHORIZATION).unwrap(), "Bearer gw-token-canary-1234");
-        assert_eq!(hdrs.get(HEADER_CF_AIG_CACHE_TTL).unwrap(), "300");
-        assert_eq!(hdrs.get(HEADER_CF_AIG_CACHE_KEY).unwrap(), "cache-key-1");
-        assert_eq!(hdrs.get(HEADER_CF_AIG_COLLECT_LOG).unwrap(), "true");
-        let meta_str = hdrs.get(HEADER_CF_AIG_METADATA).unwrap().to_str().unwrap();
-        assert!(meta_str.contains("\"env\":\"prod\""));
-        assert!(meta_str.contains("\"workload\":\"triage\""));
-        assert!(!meta_str.contains("api_token"));
-        assert!(!meta_str.contains(canary));
     }
 }

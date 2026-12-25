@@ -13,10 +13,10 @@ mod net;
 mod tests;
 
 use self::cloudflare_ai_gateway::{
-    CF_GATEWAY_BASE_URL_ENV_KEYS, CloudflareAiGatewayConfig, GatewayFailureClass, PROVIDER_CLOUDFLARE_WORKERS_AI,
-    PROVIDER_DIRECT_API, ResolvedCloudflareGateway, classify_gateway_http_error, classify_gateway_transport_error,
-    collect_cf_secret_env, is_workers_ai_model, parse_cache_status, resolve_cloudflare_gateway,
-    resolve_quota_config_from_env,
+    CF_ROUTING_OVERRIDE_ENV_KEYS, CloudflareAiGatewayConfig, GatewayFailureClass, PROVIDER_CLOUDFLARE_WORKERS_AI,
+    PROVIDER_DIRECT_API, ResolvedCloudflareGateway, caller_supplied_cf_routing, classify_gateway_http_error,
+    classify_gateway_transport_error, collect_cf_secret_env, is_workers_ai_model, parse_cache_status,
+    resolve_cloudflare_gateway, resolve_quota_config_from_env,
 };
 use self::net::{
     ValidatingResolver, env_value, error_is_egress_blocked, is_loopback_url, join_endpoint, resolve_url_candidate,
@@ -65,10 +65,10 @@ const CHAT_URL_ENV_KEYS: &[&str] = &["DIRECT_API_CHAT_URL", "OPENAI_CHAT_URL"];
 const API_KEY_ENV_KEYS: &[&str] = &["OPENAI_API_KEY", "DIRECT_API_API_KEY"];
 
 /// Whether `key` is a session environment variable that can override a [`DirectApiDriver`]
-/// endpoint URL (compared case-insensitively so no spelling of an override survives stripping).
+/// endpoint URL or gateway routing target (compared case-insensitively so no spelling survives stripping).
 #[must_use]
 pub fn is_url_override_env_key(key: &str) -> bool {
-    [BASE_URL_ENV_KEYS, RESPONSES_URL_ENV_KEYS, CHAT_URL_ENV_KEYS, CF_GATEWAY_BASE_URL_ENV_KEYS]
+    [BASE_URL_ENV_KEYS, RESPONSES_URL_ENV_KEYS, CHAT_URL_ENV_KEYS, CF_ROUTING_OVERRIDE_ENV_KEYS]
         .iter()
         .flat_map(|keys| keys.iter())
         .any(|k| k.eq_ignore_ascii_case(key))
@@ -353,18 +353,12 @@ impl DirectApiSession {
             resolve_url_candidate(cfg.chat_url.as_deref(), &ctx.env, &host_env, CHAT_URL_ENV_KEYS, allow_override)
                 .unwrap_or_else(|| (join_endpoint(&base_raw, "chat/completions"), base_from_ctx));
 
-        let cf_base_from_ctx = resolve_url_candidate(
-            cfg.cloudflare_ai_gateway.as_ref().and_then(|c| c.gateway_base_url.as_deref()),
-            &ctx.env,
-            &host_env,
-            CF_GATEWAY_BASE_URL_ENV_KEYS,
-            allow_override,
-        )
-        .is_some_and(|(_, from_ctx)| from_ctx);
+        let cf_routing_from_ctx = caller_supplied_cf_routing(&ctx.env, &ctx.non_secret_env_keys, allow_override);
 
-        // A session-supplied URL never receives a host process API key, and may only target
-        // loopback when the operator also allows private endpoints.
-        let api_key_raw = if responses_from_ctx || chat_from_ctx {
+        // A session-supplied URL or gateway routing override NEVER receives a host process API key
+        // (neither `OPENAI_API_KEY` nor Cloudflare tokens), and may only target loopback when the
+        // operator also allows private endpoints.
+        let api_key_raw = if responses_from_ctx || chat_from_ctx || cf_routing_from_ctx {
             session_env_value(&ctx.env, API_KEY_ENV_KEYS)
         } else {
             env_value(&ctx.env, &host_env, API_KEY_ENV_KEYS)
@@ -373,13 +367,14 @@ impl DirectApiSession {
         // register every secret explicitly before any validation error can be returned.
         let mut key_secrets: BTreeMap<String, String> =
             api_key_raw.iter().map(|k| ("DIRECT_API_API_KEY".to_owned(), k.trim().to_owned())).collect();
-        key_secrets.extend(collect_cf_secret_env(&ctx.env, &host_env, cf_base_from_ctx));
+        key_secrets.extend(collect_cf_secret_env(&ctx.env, &host_env, cf_routing_from_ctx));
         let redactor = ctx.effective_redactor(Some(&key_secrets));
         let scrub = |e: SwarmError| scrub_error(&redactor, e);
 
         let cf_gateway = resolve_cloudflare_gateway(
             cfg.cloudflare_ai_gateway.as_ref(),
             &ctx.env,
+            &ctx.non_secret_env_keys,
             &host_env,
             &ctx.metadata,
             cfg.allow_private_endpoints,

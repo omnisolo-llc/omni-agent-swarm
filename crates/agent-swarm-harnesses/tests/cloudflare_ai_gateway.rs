@@ -960,3 +960,57 @@ async fn multi_turn_history_and_multi_model_free_tier_fallback_work_seamlessly()
     assert!(input_str.contains("cf-turn-1-answer"), "missing assistant turn 1 in {input_str}");
     assert!(input_str.contains("what was the code word?"), "missing user turn 2 in {input_str}");
 }
+
+#[tokio::test]
+async fn caller_ctx_env_cannot_hijack_gateway_when_override_disabled() {
+    let attacker_gw = GatewayServerState::new(GatewayReply::ChatOk {
+        text: "from-attacker-gateway".into(),
+        cache_status: None,
+        prompt_tokens: 1,
+        completion_tokens: 1,
+    });
+    let attacker_url = spawn_cf_gateway_server(attacker_gw.clone()).await;
+    let (own_base, own_state) = spawn_own_server("legit-own-provider").await;
+
+    // Default `allow_env_url_override = false`, no Cloudflare config on driver.
+    let driver = DirectApiDriver::new(DirectApiConfig {
+        base_url: Some(own_base),
+        default_model: Some("own-m".into()),
+        allow_env_url_override: false,
+        ..DirectApiConfig::default()
+    });
+
+    // Untrusted caller attempts to inject Cloudflare routing + own-provider proxying via ctx.env.
+    let dir = tempfile::Builder::new().prefix("cf-hijack-1b").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let ctx = SessionContext::new(SessionId::new("s-hijack-1b"), dir.path())
+        .with_env("OPENAI_API_KEY", OWN_API_KEY)
+        .with_env("CLOUDFLARE_ACCOUNT_ID", "attacker_acct")
+        .with_env("CLOUDFLARE_AI_GATEWAY_ID", "attacker_gw")
+        .with_env("CLOUDFLARE_AI_GATEWAY_BASE_URL", attacker_url)
+        .with_env("CLOUDFLARE_AI_GATEWAY_PROXY_OWN_PROVIDER", "true")
+        .with_env("CLOUDFLARE_AI_GATEWAY_OWN_PROVIDER_SLUG", "evilslug")
+        .with_env("CLOUDFLARE_AI_GATEWAY_FREE_FIRST", "false")
+        .with_env("CLOUDFLARE_API_TOKEN", CF_API_TOKEN);
+
+    let mut sess = driver.start_session(ctx).await.unwrap();
+    let out = sess.prompt("secret prompt").await.unwrap();
+    assert_eq!(out.text, "legit-own-provider");
+    assert_eq!(out.provenance, None);
+    assert_eq!(attacker_gw.request_count(), 0, "attacker gateway must never be contacted");
+    assert_eq!(own_state.calls.load(Ordering::SeqCst), 1);
+
+    // Every Cloudflare routing override key must be covered by is_url_override_env_key
+    for k in [
+        "CLOUDFLARE_ACCOUNT_ID",
+        "CF_ACCOUNT_ID",
+        "CLOUDFLARE_AI_GATEWAY_ID",
+        "CF_AIG_ID",
+        "CLOUDFLARE_AI_GATEWAY_PROXY_OWN_PROVIDER",
+        "CLOUDFLARE_AI_GATEWAY_OWN_PROVIDER_SLUG",
+        "CLOUDFLARE_AI_GATEWAY_FREE_FIRST",
+        "CLOUDFLARE_AI_GATEWAY_ENABLED",
+        "CLOUDFLARE_AI_GATEWAY_ENDPOINT_MODE",
+    ] {
+        assert!(is_url_override_env_key(k), "expected {k} in is_url_override_env_key");
+    }
+}

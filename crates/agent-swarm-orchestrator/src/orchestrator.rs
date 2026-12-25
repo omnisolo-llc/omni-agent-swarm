@@ -2399,7 +2399,12 @@ impl SwarmOrchestrator {
         loss_report: Option<LossReport>,
     ) -> TaskResult {
         if let Some(ref prov) = turn.provenance {
-            let provider = prov.provider_used.as_deref().unwrap_or("unknown");
+            let provider = match prov.provider_used.as_deref() {
+                Some("cloudflare_workers_ai") => "cloudflare_workers_ai",
+                Some("direct_api") => "direct_api",
+                Some(p) if p.starts_with("cloudflare_ai_gateway:") => "cloudflare_ai_gateway",
+                _ => "other",
+            };
             let cache_hit = if prov.gateway_cache_hit { "true" } else { "false" };
             let exhausted = if prov.free_quota_exhausted { "true" } else { "false" };
             self.metrics.inc_counter(
@@ -3395,7 +3400,9 @@ impl SwarmOrchestrator {
             }
             for (k, v) in &lease.config_env {
                 ctx.env.insert(k.clone(), v.clone());
-                if !req.env.contains_key(k) {
+                if !req.env.contains_key(k)
+                    || (is_direct_api && agent_swarm_harnesses::direct_api::is_url_override_env_key(k))
+                {
                     ctx.non_secret_env_keys.insert(k.clone());
                 }
             }

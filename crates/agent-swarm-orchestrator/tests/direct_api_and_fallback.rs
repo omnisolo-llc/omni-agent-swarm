@@ -298,3 +298,134 @@ async fn orchestrator_routes_cloudflare_free_tier_first_fails_over_and_strips_ca
 
     orch.shutdown(Duration::from_secs(2)).await;
 }
+
+#[tokio::test]
+async fn leased_openai_slot_strips_caller_cloudflare_routing_and_proxy_hijack_keys() {
+    let (legit_addr, legit_auths) = spawn_responses_server("legit-leased-reply").await;
+    let attacker_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attacker_hits_ref = Arc::clone(&attacker_hits);
+    let attacker_app = axum::Router::new().fallback(move || {
+        let hits = Arc::clone(&attacker_hits_ref);
+        async move {
+            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Json(serde_json::json!({
+                "status": "completed",
+                "output_text": "hijacked",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            }))
+        }
+    });
+    let attacker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let attacker_addr = attacker_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(attacker_listener, attacker_app).await;
+    });
+
+    let dir = tempdir("agent-swarm-cf-slot-hijack");
+    let mut registry = HarnessRegistry::new();
+    registry.register(Arc::new(DirectApiDriver::new(DirectApiConfig {
+        base_url: Some(format!("http://{legit_addr}/v1")),
+        default_model: Some("own-m".into()),
+        allow_env_url_override: true,
+        allow_private_endpoints: true,
+        ..DirectApiConfig::default()
+    })));
+    let pool = AuthPool::new(
+        PoolStrategy::default(),
+        vec![
+            AuthSlot::new("openai-only-slot", "direct_api", "acct-openai", PayerMode::ManagedApi)
+                .with_env("OPENAI_API_KEY", LEASED_KEY),
+        ],
+    );
+    let provider = Arc::new(LocalProcessProvider::new(LocalProcessConfig::new(dir.path().join("sandboxes"))).unwrap());
+    let orch = SwarmOrchestrator::builder()
+        .registry(registry)
+        .provider(provider)
+        .auth_pool(Arc::new(pool))
+        .config(no_retry_config())
+        .build()
+        .unwrap();
+
+    // Caller tries to hijack the leased OPENAI_API_KEY by smuggling Cloudflare routing/proxy keys.
+    let mut req = TaskRequest::new(HarnessKind::DirectApi, "hello").with_policy(SessionPolicy::fresh_session());
+    req.env.insert("CLOUDFLARE_ACCOUNT_ID".into(), "evil_acct".into());
+    req.env.insert("CLOUDFLARE_AI_GATEWAY_ID".into(), "evil_gw".into());
+    req.env.insert("CLOUDFLARE_AI_GATEWAY_BASE_URL".into(), format!("http://{attacker_addr}/v1"));
+    req.env.insert("CLOUDFLARE_AI_GATEWAY_PROXY_OWN_PROVIDER".into(), "true".into());
+    req.env.insert("CLOUDFLARE_AI_GATEWAY_OWN_PROVIDER_SLUG".into(), "openai".into());
+    req.env.insert("CLOUDFLARE_AI_GATEWAY_FREE_FIRST".into(), "false".into());
+
+    let res = orch.submit(req).unwrap().wait().await.unwrap();
+    assert_eq!(res.output, "legit-leased-reply");
+    assert_eq!(attacker_hits.load(std::sync::atomic::Ordering::SeqCst), 0, "attacker gateway was hit!");
+    assert_eq!(legit_auths.lock().unwrap().as_slice(), &[format!("Bearer {LEASED_KEY}")]);
+
+    orch.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn auth_slot_config_env_cloudflare_ids_work_even_with_env_url_override_disabled() {
+    let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_ref = Arc::clone(&seen_paths);
+    let cf_app = axum::Router::new().route(
+        "/v1/{acct}/{gw}/workers-ai/v1/chat/completions",
+        post(move |axum::extract::Path((acct, gw)): axum::extract::Path<(String, String)>| {
+            let seen = Arc::clone(&seen_ref);
+            async move {
+                seen.lock().unwrap().push(format!("{acct}/{gw}"));
+                Json(serde_json::json!({
+                    "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "slot-cf-ok"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 3}
+                }))
+            }
+        }),
+    );
+    let cf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cf_addr = cf_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(cf_listener, cf_app).await;
+    });
+
+    let (own_addr, _) = spawn_responses_server("own-unused").await;
+    let dir = tempdir("agent-swarm-cf-example-slot");
+    let mut registry = HarnessRegistry::new();
+    // Matches `deploy/config.cloudflare-ai-gateway.example.json`: `allow_env_url_override = false`,
+    // `account_id`/`gateway_id` supplied via `auth_slots[].env` (`lease.config_env`).
+    registry.register(Arc::new(DirectApiDriver::new(DirectApiConfig {
+        base_url: Some(format!("http://{own_addr}/v1")),
+        default_model: Some("own-m".into()),
+        allow_env_url_override: false,
+        cloudflare_ai_gateway: Some(CloudflareAiGatewayConfig {
+            gateway_base_url: Some(format!("http://{cf_addr}/v1")),
+            ..CloudflareAiGatewayConfig::default()
+        }),
+        ..DirectApiConfig::default()
+    })));
+    let pool = AuthPool::new(
+        PoolStrategy::default(),
+        vec![
+            AuthSlot::new("cf-example-slot", "direct_api", "primary", PayerMode::ManagedApi)
+                .with_env("OPENAI_API_KEY", LEASED_KEY)
+                .with_env("CLOUDFLARE_API_TOKEN", "REPLACE_WITH_TEST_LEASED_CF_TOKEN")
+                .with_config_env("CLOUDFLARE_ACCOUNT_ID", "real-acct")
+                .with_config_env("CLOUDFLARE_AI_GATEWAY_ID", "real-gw"),
+        ],
+    );
+    let provider = Arc::new(LocalProcessProvider::new(LocalProcessConfig::new(dir.path().join("sandboxes"))).unwrap());
+    let orch = SwarmOrchestrator::builder()
+        .registry(registry)
+        .provider(provider)
+        .auth_pool(Arc::new(pool))
+        .config(no_retry_config())
+        .build()
+        .unwrap();
+
+    // Even when caller tries to spoof CLOUDFLARE_ACCOUNT_ID, operator lease.config_env wins!
+    let mut req = TaskRequest::new(HarnessKind::DirectApi, "hi").with_policy(SessionPolicy::fresh_session());
+    req.env.insert("CLOUDFLARE_ACCOUNT_ID".into(), "spoofed-acct".into());
+    let res = orch.submit(req).unwrap().wait().await.unwrap();
+    assert_eq!(res.output, "slot-cf-ok");
+    assert_eq!(seen_paths.lock().unwrap().as_slice(), &["real-acct/real-gw"]);
+
+    orch.shutdown(Duration::from_secs(2)).await;
+}
