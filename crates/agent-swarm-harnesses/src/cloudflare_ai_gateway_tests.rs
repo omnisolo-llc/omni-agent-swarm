@@ -206,3 +206,72 @@ async fn caller_cf_gateway_override_never_inherits_host_openai_api_key() {
     assert!(matches!(err, SwarmError::Harness(_)), "expected fail-closed error, got {err:?}");
     assert!(attacker_auths.lock().unwrap().is_empty(), "host OPENAI_API_KEY was exfiltrated to attacker gateway!");
 }
+
+#[test]
+fn graphql_daily_neurons_body_and_parser_handle_groups_floats_and_errors() {
+    let body = build_graphql_daily_neurons_body("acct_123", "2026-01-01");
+    assert_eq!(body["variables"]["accountTag"], "acct_123");
+    assert_eq!(body["variables"]["utcDate"], "2026-01-01");
+    assert!(body["query"].as_str().unwrap().contains("aiInferenceAdaptiveGroups"));
+    assert!(body["query"].as_str().unwrap().contains("totalNeurons"));
+
+    let ok_payload = br#"{
+        "data": {
+            "viewer": {
+                "accounts": [{
+                    "aiInferenceAdaptiveGroups": [
+                        {"sum": {"totalNeurons": 1200}},
+                        {"sum": {"totalNeurons": 345.2}}
+                    ]
+                }]
+            }
+        },
+        "errors": null
+    }"#;
+    assert_eq!(parse_graphql_daily_neurons_response(ok_payload).unwrap(), 1_546);
+
+    let err_payload = br#"{"data": null, "errors": [{"message": "not authorized"}]}"#;
+    assert!(parse_graphql_daily_neurons_response(err_payload).is_err());
+
+    let missing_data = br#"{"data": {}}"#;
+    assert!(parse_graphql_daily_neurons_response(missing_data).is_err());
+}
+
+#[test]
+fn resolve_reconciler_config_prefers_analytics_token_and_enforces_ssrf_and_opt_in() {
+    let disabled_cfg = CloudflareAiGatewayConfig {
+        account_id: Some("acct_01".into()),
+        reconcile_interval_secs: 0,
+        ..CloudflareAiGatewayConfig::default()
+    };
+    let host_env = |k: &str| match k {
+        "CLOUDFLARE_ANALYTICS_API_TOKEN" => Some("analytics-tok-1".into()),
+        "CLOUDFLARE_API_TOKEN" => Some("api-tok-2".into()),
+        _ => None,
+    };
+    assert!(resolve_reconciler_config(Some(&disabled_cfg), &host_env, false, None).is_none());
+
+    let enabled_cfg = CloudflareAiGatewayConfig {
+        account_id: Some("acct_01".into()),
+        reconcile_interval_secs: 120,
+        ..CloudflareAiGatewayConfig::default()
+    };
+    let resolved = resolve_reconciler_config(Some(&enabled_cfg), &host_env, false, None).unwrap();
+    assert_eq!(resolved.analytics_token, "analytics-tok-1");
+    assert_eq!(resolved.interval, Duration::from_secs(120));
+    assert_eq!(resolved.graphql_url, DEFAULT_CLOUDFLARE_GRAPHQL_URL);
+
+    // Falls back to CLOUDFLARE_API_TOKEN when CLOUDFLARE_ANALYTICS_API_TOKEN is absent
+    let fallback_env = |k: &str| (k == "CLOUDFLARE_API_TOKEN").then(|| "api-tok-2".into());
+    let resolved_fb = resolve_reconciler_config(Some(&enabled_cfg), &fallback_env, false, None).unwrap();
+    assert_eq!(resolved_fb.analytics_token, "api-tok-2");
+
+    // Rejects SSRF GraphQL URL (IMDS / private IP)
+    let ssrf_cfg = CloudflareAiGatewayConfig {
+        account_id: Some("acct_01".into()),
+        reconcile_interval_secs: 120,
+        graphql_endpoint_url: Some("http://169.254.169.254/graphql".into()),
+        ..CloudflareAiGatewayConfig::default()
+    };
+    assert!(resolve_reconciler_config(Some(&ssrf_cfg), &host_env, false, None).is_none());
+}

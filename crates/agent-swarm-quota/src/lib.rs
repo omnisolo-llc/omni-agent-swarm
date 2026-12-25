@@ -65,9 +65,10 @@ pub use frames::{
     reason_mentions_five_hour_limit,
 };
 pub use free_tier_quota::{
-    DEFAULT_DAILY_FREE_BUDGET_UNITS, DEFAULT_MIN_UNITS_PER_REQUEST, DEFAULT_TRANSIENT_COOLDOWN_BASE_MS,
-    DEFAULT_TRANSIENT_COOLDOWN_MAX_MS, DEFAULT_UNITS_PER_1K_INPUT_TOKENS, DEFAULT_UNITS_PER_1K_OUTPUT_TOKENS,
-    FreeTierAvailability, FreeTierQuotaConfig, FreeTierQuotaSnapshot, FreeTierQuotaTracker, UTC_DAY_MS,
+    DEFAULT_DAILY_FREE_BUDGET_UNITS, DEFAULT_IN_FLIGHT_RESERVE_UNITS, DEFAULT_MIN_UNITS_PER_REQUEST,
+    DEFAULT_TRANSIENT_COOLDOWN_BASE_MS, DEFAULT_TRANSIENT_COOLDOWN_MAX_MS, DEFAULT_UNITS_PER_1K_INPUT_TOKENS,
+    DEFAULT_UNITS_PER_1K_OUTPUT_TOKENS, FreeTierAvailability, FreeTierQuotaConfig, FreeTierQuotaSnapshot,
+    FreeTierQuotaTracker, FreeTierReservation, ModelUnitRates, UTC_DAY_MS, builtin_model_unit_rates, format_utc_date,
     next_utc_midnight_ms, utc_day_index,
 };
 pub use ledger::{BudgetScope, LedgerEntry, RateCard, Reservation, ScopeSnapshot, TokenCounts, UsageLedger};

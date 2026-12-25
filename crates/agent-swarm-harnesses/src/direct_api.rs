@@ -16,7 +16,8 @@ use self::cloudflare_ai_gateway::{
     CF_ROUTING_OVERRIDE_ENV_KEYS, CloudflareAiGatewayConfig, GatewayFailureClass, PROVIDER_CLOUDFLARE_WORKERS_AI,
     PROVIDER_DIRECT_API, ResolvedCloudflareGateway, caller_supplied_cf_routing, classify_gateway_http_error,
     classify_gateway_transport_error, collect_cf_secret_env, is_workers_ai_model, parse_cache_status,
-    resolve_cloudflare_gateway, resolve_quota_config_from_env,
+    reconcile_quota_once_standalone, resolve_cloudflare_gateway, resolve_quota_config_from_env,
+    resolve_reconciler_config, spawn_background_reconciler,
 };
 use self::net::{
     ValidatingResolver, env_value, error_is_egress_blocked, is_loopback_url, join_endpoint, resolve_url_candidate,
@@ -38,6 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -185,6 +187,16 @@ impl Default for DirectApiConfig {
 }
 
 type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
+/// Host environment lookup callback used by [`DirectApiDriver`].
+pub type EnvLookupFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+struct ReconcilerGuard(CancellationToken);
+
+impl Drop for ReconcilerGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
 
 /// In-process OpenAI-compatible HTTP harness driver with optional free-quota-first
 /// Cloudflare AI Gateway routing and deterministic failover to own tokens.
@@ -193,6 +205,10 @@ pub struct DirectApiDriver {
     cfg: DirectApiConfig,
     free_tier_quota: Arc<FreeTierQuotaTracker>,
     clock: ClockFn,
+    env_lookup: EnvLookupFn,
+    reconcile_timeout: Option<Duration>,
+    reconciler_started: Arc<AtomicBool>,
+    reconciler_guard: Arc<ReconcilerGuard>,
 }
 
 impl std::fmt::Debug for DirectApiDriver {
@@ -200,6 +216,7 @@ impl std::fmt::Debug for DirectApiDriver {
         f.debug_struct("DirectApiDriver")
             .field("cfg", &self.cfg)
             .field("free_tier_quota", &self.free_tier_quota.snapshot((self.clock)()))
+            .field("reconciler_started", &self.reconciler_started.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -209,7 +226,15 @@ impl DirectApiDriver {
     #[must_use]
     pub fn new(cfg: DirectApiConfig) -> Self {
         let quota_cfg = resolve_quota_config_from_env(cfg.cloudflare_ai_gateway.as_ref());
-        Self { cfg, free_tier_quota: Arc::new(FreeTierQuotaTracker::new(quota_cfg)), clock: Arc::new(now_ms) }
+        Self {
+            cfg,
+            free_tier_quota: Arc::new(FreeTierQuotaTracker::new(quota_cfg)),
+            clock: Arc::new(now_ms),
+            env_lookup: Arc::new(|k: &str| std::env::var(k).ok()),
+            reconcile_timeout: None,
+            reconciler_started: Arc::new(AtomicBool::new(false)),
+            reconciler_guard: Arc::new(ReconcilerGuard(CancellationToken::new())),
+        }
     }
 
     /// Override the wall-clock source (ms since Unix epoch) used for UTC-day
@@ -218,6 +243,70 @@ impl DirectApiDriver {
     pub fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Override the daemon host environment lookup (useful for isolated tests
+    /// without mutating process-global environment variables).
+    #[must_use]
+    pub fn with_env_lookup(mut self, env_lookup: EnvLookupFn) -> Self {
+        self.env_lookup = env_lookup;
+        self
+    }
+
+    /// Override the HTTP timeout for optional asynchronous background Cloudflare
+    /// GraphQL quota reconciliation (defaults to 5 seconds).
+    #[must_use]
+    pub fn with_reconcile_timeout(mut self, timeout: Duration) -> Self {
+        self.reconcile_timeout = Some(timeout);
+        self
+    }
+
+    /// Start the optional asynchronous background Cloudflare GraphQL reconciler
+    /// once if configured (`reconcile_interval_secs > 0` + analytics token present)
+    /// and a Tokio runtime is active. Strictly non-blocking (`~0ms` inline).
+    ///
+    /// Returns `true` if a new background reconciler task was spawned.
+    pub fn start_background_reconciler(&self) -> bool {
+        if self.reconciler_started.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(rec_cfg) = resolve_reconciler_config(
+            self.cfg.cloudflare_ai_gateway.as_ref(),
+            &|k| (self.env_lookup)(k),
+            self.cfg.allow_private_endpoints,
+            self.reconcile_timeout,
+        ) else {
+            return false;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return false;
+        }
+        if self.reconciler_started.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return false;
+        }
+        spawn_background_reconciler(
+            rec_cfg,
+            Arc::clone(&self.free_tier_quota),
+            Arc::clone(&self.clock),
+            self.reconciler_guard.0.clone(),
+        );
+        true
+    }
+
+    /// Execute one non-blocking-to-hot-path GraphQL reconciliation round and
+    /// return the updated local daily usage count (`Ok(None)` when disabled or
+    /// unconfigured).
+    pub async fn reconcile_free_tier_quota_once(&self) -> std::result::Result<Option<u64>, String> {
+        let Some(rec_cfg) = resolve_reconciler_config(
+            self.cfg.cloudflare_ai_gateway.as_ref(),
+            &|k| (self.env_lookup)(k),
+            self.cfg.allow_private_endpoints,
+            self.reconcile_timeout,
+        ) else {
+            return Ok(None);
+        };
+        let updated = reconcile_quota_once_standalone(&rec_cfg, &self.free_tier_quota, self.clock.as_ref()).await?;
+        Ok(Some(updated))
     }
 
     /// Return a handle to the shared free-tier quota tracker.
@@ -252,9 +341,11 @@ impl AgentHarnessDriver for DirectApiDriver {
     }
 
     async fn start_session(&self, ctx: SessionContext) -> Result<Box<dyn LiveSession>> {
-        let session = DirectApiSession::from_context_with_tracker(
+        self.start_background_reconciler();
+        let session = DirectApiSession::from_context_full(
             &self.cfg,
             ctx,
+            |key| (self.env_lookup)(key),
             Arc::clone(&self.free_tier_quota),
             Arc::clone(&self.clock),
         )?;
@@ -268,10 +359,12 @@ impl AgentHarnessDriver for DirectApiDriver {
     /// Keeps the capsule envelope inside the session: an explicit [`META_USER_PROMPT`] replaces
     /// the caller-composed first prompt, which would otherwise drop the imported history.
     async fn import_capsule(&self, ctx: SessionContext, capsule: &SessionCapsule) -> Result<ImportedSession> {
+        self.start_background_reconciler();
         let (report, envelope) = capsule.plan_import(&self.kind(), false, DEFAULT_ENVELOPE_BYTES);
-        let mut session = DirectApiSession::from_context_with_tracker(
+        let mut session = DirectApiSession::from_context_full(
             &self.cfg,
             ctx,
+            |key| (self.env_lookup)(key),
             Arc::clone(&self.free_tier_quota),
             Arc::clone(&self.clock),
         )?;
@@ -308,15 +401,6 @@ struct DirectApiSession {
 }
 
 impl DirectApiSession {
-    fn from_context_with_tracker(
-        cfg: &DirectApiConfig,
-        ctx: SessionContext,
-        free_tier_quota: Arc<FreeTierQuotaTracker>,
-        clock: ClockFn,
-    ) -> Result<Self> {
-        Self::from_context_full(cfg, ctx, |key| std::env::var(key).ok(), free_tier_quota, clock)
-    }
-
     #[cfg(test)]
     fn from_context_with_host_env<F>(cfg: &DirectApiConfig, ctx: SessionContext, host_env: F) -> Result<Self>
     where
@@ -729,28 +813,6 @@ impl DirectApiSession {
             return Err(FreeTierAttemptOutcome::Failover { reason, free_quota_exhausted: false, retry_after_ms: None });
         }
 
-        match self.free_tier_quota.check_availability(now) {
-            FreeTierAvailability::Available => {}
-            FreeTierAvailability::DailyQuotaExhausted { reset_at_ms, reason } => {
-                let full_reason = format!("free_quota_exhausted:{reason}");
-                self.free_tier_quota.record_fallback(now, &full_reason);
-                return Err(FreeTierAttemptOutcome::Failover {
-                    reason: full_reason,
-                    free_quota_exhausted: true,
-                    retry_after_ms: Some(reset_at_ms.saturating_sub(now)),
-                });
-            }
-            FreeTierAvailability::TransientCooldown { retry_at_ms, reason } => {
-                let full_reason = format!("gateway_cooldown:{reason}");
-                self.free_tier_quota.record_fallback(now, &full_reason);
-                return Err(FreeTierAttemptOutcome::Failover {
-                    reason: full_reason,
-                    free_quota_exhausted: false,
-                    retry_after_ms: Some(retry_at_ms.saturating_sub(now)),
-                });
-            }
-        }
-
         let mut candidate_models: Vec<String> = Vec::with_capacity(gw.free_tier_models.len() + 1);
         if let Some(ref explicit) = self.explicit_cf_model {
             candidate_models.push(gw.endpoint_mode.normalize_model(explicit));
@@ -762,6 +824,43 @@ impl DirectApiSession {
             }
         }
 
+        // Pure in-memory (~0ms) atomic pre-dispatch reservation prevents concurrent
+        // calls from racing past the daily safety cap.
+        let total_prompt_bytes = self
+            .system_prompt
+            .as_ref()
+            .map_or(0, String::len)
+            .saturating_add(self.history_bytes)
+            .saturating_add(user_text.len());
+        let estimated_input_tokens = ((total_prompt_bytes as u64) / 4).max(1);
+        let reserve_units = self
+            .free_tier_quota
+            .config()
+            .estimate_reservation_units(candidate_models.first().map(String::as_str), estimated_input_tokens);
+
+        let reservation = match self.free_tier_quota.reserve_units(now, reserve_units) {
+            Ok(permit) => permit,
+            Err(FreeTierAvailability::DailyQuotaExhausted { reset_at_ms, reason }) => {
+                let full_reason = format!("free_quota_exhausted:{reason}");
+                self.free_tier_quota.record_fallback(now, &full_reason);
+                return Err(FreeTierAttemptOutcome::Failover {
+                    reason: full_reason,
+                    free_quota_exhausted: true,
+                    retry_after_ms: Some(reset_at_ms.saturating_sub(now)),
+                });
+            }
+            Err(FreeTierAvailability::TransientCooldown { retry_at_ms, reason }) => {
+                let full_reason = format!("gateway_cooldown:{reason}");
+                self.free_tier_quota.record_fallback(now, &full_reason);
+                return Err(FreeTierAttemptOutcome::Failover {
+                    reason: full_reason,
+                    free_quota_exhausted: false,
+                    retry_after_ms: Some(retry_at_ms.saturating_sub(now)),
+                });
+            }
+            Err(FreeTierAvailability::Available) => unreachable!("reserve_units never returns Err(Available)"),
+        };
+
         let mut last_reason = "cloudflare_free_tier_unavailable".to_owned();
         for (idx, model_name) in candidate_models.iter().enumerate() {
             let body = self.build_chat_body(
@@ -772,15 +871,17 @@ impl DirectApiSession {
             );
             let resp =
                 self.post_json(&gw.free_tier_chat_url, &body, gw.api_token.as_deref(), Some(&gw.gateway_headers)).await;
+            let settle_now = (self.clock)();
             let (status, retry_after_ms, (cache_hit, cache_status), raw) = match resp {
                 Ok(ok) => ok,
                 Err(err) => {
                     if matches!(err.err, SwarmError::Cancelled | SwarmError::EgressBlocked(_)) {
+                        reservation.release();
                         return Err(FreeTierAttemptOutcome::Fatal(err.err));
                     }
                     let failure = classify_gateway_transport_error(&err.err.to_string(), &self.redactor);
                     if let GatewayFailureClass::Transient { retry_after_ms, reason } = failure {
-                        self.free_tier_quota.record_transient_failure(now, retry_after_ms, &reason);
+                        reservation.settle_transient_failure(settle_now, retry_after_ms, &reason);
                         self.emit_fallback_log(&reason);
                         return Err(FreeTierAttemptOutcome::Failover {
                             reason,
@@ -788,6 +889,7 @@ impl DirectApiSession {
                             retry_after_ms,
                         });
                     }
+                    reservation.release();
                     return Err(FreeTierAttemptOutcome::Fatal(err.err));
                 }
             };
@@ -797,7 +899,7 @@ impl DirectApiSession {
                     Ok(v) => v,
                     Err(e) => {
                         let reason = format!("cloudflare_invalid_json: {e}");
-                        self.free_tier_quota.record_transient_failure(now, None, &reason);
+                        reservation.settle_transient_failure(settle_now, None, &reason);
                         self.emit_fallback_log(&reason);
                         return Err(FreeTierAttemptOutcome::Failover {
                             reason,
@@ -808,7 +910,7 @@ impl DirectApiSession {
                 };
                 let Some(text) = extract_chat_text(&parsed) else {
                     let reason = "cloudflare_missing_assistant_content".to_owned();
-                    self.free_tier_quota.record_transient_failure(now, None, &reason);
+                    reservation.settle_transient_failure(settle_now, None, &reason);
                     self.emit_fallback_log(&reason);
                     return Err(FreeTierAttemptOutcome::Failover {
                         reason,
@@ -825,8 +927,14 @@ impl DirectApiSession {
                     .and_then(Value::as_str)
                     .unwrap_or("end_turn");
                 let stop_reason = self.redactor.redact(raw_stop);
-                self.free_tier_quota.record_success(now, cache_hit, usage.input_tokens, usage.output_tokens);
-                let snap = self.free_tier_quota.snapshot(now);
+                reservation.settle_success(
+                    settle_now,
+                    Some(model_name.as_str()),
+                    cache_hit,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                );
+                let snap = self.free_tier_quota.snapshot(settle_now);
                 return Ok(TurnOutcome {
                     text: self.redactor.redact(&text),
                     stop_reason,
@@ -845,16 +953,16 @@ impl DirectApiSession {
 
             match classify_gateway_http_error(status.as_u16(), retry_after_ms, &raw, &self.redactor) {
                 GatewayFailureClass::DailyQuotaExhausted { reason } => {
-                    let reset_at_ms = self.free_tier_quota.record_daily_exhaustion(now, &reason);
+                    let reset_at_ms = reservation.settle_daily_exhaustion(settle_now, &reason);
                     self.emit_fallback_log(&reason);
                     return Err(FreeTierAttemptOutcome::Failover {
                         reason,
                         free_quota_exhausted: true,
-                        retry_after_ms: Some(reset_at_ms.saturating_sub(now)),
+                        retry_after_ms: Some(reset_at_ms.saturating_sub(settle_now)),
                     });
                 }
                 GatewayFailureClass::Transient { retry_after_ms, reason } => {
-                    self.free_tier_quota.record_transient_failure(now, retry_after_ms, &reason);
+                    reservation.settle_transient_failure(settle_now, retry_after_ms, &reason);
                     self.emit_fallback_log(&reason);
                     return Err(FreeTierAttemptOutcome::Failover {
                         reason,
@@ -863,7 +971,7 @@ impl DirectApiSession {
                     });
                 }
                 GatewayFailureClass::AuthOrConfig { reason } => {
-                    self.free_tier_quota.record_transient_failure(now, None, &reason);
+                    reservation.settle_transient_failure(settle_now, None, &reason);
                     self.emit_fallback_log(&reason);
                     return Err(FreeTierAttemptOutcome::Failover {
                         reason,
@@ -876,7 +984,7 @@ impl DirectApiSession {
                     if model_not_found && idx + 1 < candidate_models.len() {
                         continue;
                     }
-                    self.free_tier_quota.record_fallback(now, &last_reason);
+                    reservation.settle_fallback(settle_now, &last_reason);
                     self.emit_fallback_log(&last_reason);
                     return Err(FreeTierAttemptOutcome::Failover {
                         reason: last_reason,
@@ -887,7 +995,7 @@ impl DirectApiSession {
             }
         }
 
-        self.free_tier_quota.record_fallback(now, &last_reason);
+        reservation.settle_fallback((self.clock)(), &last_reason);
         Err(FreeTierAttemptOutcome::Failover { reason: last_reason, free_quota_exhausted: false, retry_after_ms: None })
     }
 

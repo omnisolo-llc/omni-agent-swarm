@@ -13,7 +13,7 @@
         "free_tier_first": true,
         "proxy_own_provider_through_gateway": false,
         "own_provider_slug": "openai",
-        "daily_free_neurons_budget": 10000,
+        "daily_free_neurons_budget": 8500,
         "cache_ttl_secs": 300,
         "collect_log": true
       }

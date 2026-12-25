@@ -1010,7 +1010,303 @@ async fn caller_ctx_env_cannot_hijack_gateway_when_override_disabled() {
         "CLOUDFLARE_AI_GATEWAY_FREE_FIRST",
         "CLOUDFLARE_AI_GATEWAY_ENABLED",
         "CLOUDFLARE_AI_GATEWAY_ENDPOINT_MODE",
+        "CLOUDFLARE_GRAPHQL_URL",
+        "CLOUDFLARE_AI_GATEWAY_RECONCILE_INTERVAL_SECS",
     ] {
         assert!(is_url_override_env_key(k), "expected {k} in is_url_override_env_key");
     }
+}
+
+#[tokio::test]
+async fn per_model_neuron_pricing_and_explicit_override_tracked_end_to_end() {
+    use agent_swarm_quota::ModelUnitRates;
+
+    let gw_state = GatewayServerState::new(GatewayReply::ChatOk {
+        text: "model-priced-ok".into(),
+        cache_status: Some("MISS".into()),
+        prompt_tokens: 1_000,
+        completion_tokens: 1_000,
+    });
+    let gw_base = spawn_cf_gateway_server(gw_state).await;
+    let (own_base, _) = spawn_own_server("own-unused").await;
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert("@cf/custom/override-model".into(), ModelUnitRates::new(10, 20));
+
+    let driver = DirectApiDriver::new(DirectApiConfig {
+        base_url: Some(own_base),
+        default_model: Some("own-m".into()),
+        cloudflare_ai_gateway: Some(CloudflareAiGatewayConfig {
+            account_id: Some("acct_pricing".into()),
+            gateway_id: Some("gw_pricing".into()),
+            gateway_base_url: Some(gw_base),
+            model_neurons_per_1k_tokens: overrides,
+            ..CloudflareAiGatewayConfig::default()
+        }),
+        ..DirectApiConfig::default()
+    });
+    assert_eq!(driver.free_tier_quota_snapshot().daily_budget_units, Some(8_500));
+
+    // 1) Default llama-3.3-70b: 31 in + 236 out = 267 Neurons
+    let mut s1 = driver.start_session(base_ctx("s-p1")).await.unwrap();
+    s1.prompt("call 1").await.unwrap();
+    assert_eq!(driver.free_tier_quota_snapshot().units_consumed_today, 267);
+
+    // 2) llama-3.1-8b: 5 in + 41 out = 46 Neurons (total 313)
+    let mut ctx2 = base_ctx("s-p2");
+    ctx2.model = Some("@cf/meta/llama-3.1-8b-instruct-fp8-fast".into());
+    let mut s2 = driver.start_session(ctx2).await.unwrap();
+    s2.prompt("call 2").await.unwrap();
+    assert_eq!(driver.free_tier_quota_snapshot().units_consumed_today, 313);
+
+    // 3) qwen3-30b: 6 in + 36 out = 42 Neurons (total 355)
+    let mut ctx3 = base_ctx("s-p3");
+    ctx3.model = Some("@cf/qwen/qwen3-30b-a3b-fp8".into());
+    let mut s3 = driver.start_session(ctx3).await.unwrap();
+    s3.prompt("call 3").await.unwrap();
+    assert_eq!(driver.free_tier_quota_snapshot().units_consumed_today, 355);
+
+    // 4) Unknown model fallback: 45 in + 300 out = 345 Neurons (total 700)
+    let mut ctx4 = base_ctx("s-p4");
+    ctx4.model = Some("@cf/unknown/new-model".into());
+    let mut s4 = driver.start_session(ctx4).await.unwrap();
+    s4.prompt("call 4").await.unwrap();
+    assert_eq!(driver.free_tier_quota_snapshot().units_consumed_today, 700);
+
+    // 5) Explicit config override: 10 in + 20 out = 30 Neurons (total 730)
+    let mut ctx5 = base_ctx("s-p5");
+    ctx5.model = Some("@cf/custom/override-model".into());
+    let mut s5 = driver.start_session(ctx5).await.unwrap();
+    s5.prompt("call 5").await.unwrap();
+    assert_eq!(driver.free_tier_quota_snapshot().units_consumed_today, 730);
+}
+
+#[tokio::test]
+async fn concurrent_requests_cannot_race_past_local_safety_cap_and_cache_hits_release_permits() {
+    use std::time::Duration;
+
+    let cf_calls = Arc::new(AtomicUsize::new(0));
+    let cf_calls_ref = Arc::clone(&cf_calls);
+    let app = Router::new().route(
+        "/v1/{account}/{gateway}/workers-ai/v1/chat/completions",
+        post(move || {
+            let cf_calls = Arc::clone(&cf_calls_ref);
+            async move {
+                cf_calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let mut hdrs = HeaderMap::new();
+                hdrs.insert(HEADER_CF_AIG_CACHE_STATUS, HeaderValue::from_static("HIT"));
+                (
+                    StatusCode::OK,
+                    hdrs,
+                    Json(json!({
+                        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "cf-slow-hit"}}],
+                        "usage": {"prompt_tokens": 500, "completion_tokens": 500}
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let gw_base = format!("http://{addr}/v1");
+    let (own_base, own_state) = spawn_own_server("own-overflow-ok").await;
+
+    // Budget 500 with 250 in-flight reserve -> at most 2 concurrent CF calls allowed!
+    let driver = DirectApiDriver::new(DirectApiConfig {
+        base_url: Some(own_base),
+        default_model: Some("own-m".into()),
+        cloudflare_ai_gateway: Some(CloudflareAiGatewayConfig {
+            account_id: Some("acct_race".into()),
+            gateway_id: Some("gw_race".into()),
+            gateway_base_url: Some(gw_base),
+            daily_free_neurons_budget: Some(500),
+            in_flight_reserve_units: Some(250),
+            ..CloudflareAiGatewayConfig::default()
+        }),
+        ..DirectApiConfig::default()
+    });
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(6));
+    let mut joins = Vec::new();
+    for i in 0..6 {
+        let d = driver.clone();
+        let b = Arc::clone(&barrier);
+        joins.push(tokio::spawn(async move {
+            let mut sess = d.start_session(base_ctx(&format!("s-race-{i}"))).await.unwrap();
+            b.wait().await;
+            sess.prompt("concurrent prompt").await.unwrap()
+        }));
+    }
+
+    let mut cf_served = 0usize;
+    let mut own_served = 0usize;
+    for j in joins {
+        let out = j.await.unwrap();
+        match out.provenance.as_ref().and_then(|p| p.provider_used.as_deref()) {
+            Some(PROVIDER_CLOUDFLARE_WORKERS_AI) => cf_served += 1,
+            Some(PROVIDER_DIRECT_API) => own_served += 1,
+            other => panic!("unexpected provider {other:?}"),
+        }
+    }
+
+    assert_eq!(cf_served, 2, "only 2 x 250 = 500 in-flight permits may hit CF concurrently");
+    assert_eq!(own_served, 4, "4 racing calls must fail over immediately without exceeding cap");
+    assert_eq!(cf_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(own_state.calls.load(Ordering::SeqCst), 4);
+
+    // Because both CF calls settled as cache HITs (0 Neurons), all reservations released and
+    // free tier remains healthy for subsequent calls!
+    let snap = driver.free_tier_quota_snapshot();
+    assert_eq!(snap.in_flight_reserved_units, 0);
+    assert_eq!(snap.units_consumed_today, 0);
+    assert_eq!(snap.cache_hits, 2);
+    assert!(snap.available);
+
+    let mut follow_up = driver.start_session(base_ctx("s-race-after")).await.unwrap();
+    let out = follow_up.prompt("post-hit prompt").await.unwrap();
+    assert_eq!(out.provenance.unwrap().provider_used.as_deref(), Some(PROVIDER_CLOUDFLARE_WORKERS_AI));
+}
+
+#[tokio::test]
+async fn graphql_reconciler_monotonic_high_water_mark_and_zero_hot_path_blocking() {
+    use std::time::{Duration, Instant};
+
+    const ANALYTICS_TOKEN: &str = "REPLACE_WITH_TEST_ANALYTICS_TOKEN_777777";
+
+    let remote_neurons = Arc::new(AtomicU64::new(1_000));
+    let gql_mode = Arc::new(AtomicUsize::new(0)); // 0 = ok, 1 = hang, 2 = http 500
+    let gql_auths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let gql_dates = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let rn = Arc::clone(&remote_neurons);
+    let gm = Arc::clone(&gql_mode);
+    let ga = Arc::clone(&gql_auths);
+    let gd = Arc::clone(&gql_dates);
+    let gql_app = Router::new().route(
+        "/graphql",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let rn = Arc::clone(&rn);
+            let gm = Arc::clone(&gm);
+            let ga = Arc::clone(&ga);
+            let gd = Arc::clone(&gd);
+            async move {
+                if let Some(a) = header_str(&headers, "authorization") {
+                    ga.lock().unwrap().push(a);
+                }
+                if let Some(d) = body.pointer("/variables/utcDate").and_then(Value::as_str) {
+                    gd.lock().unwrap().push(d.to_owned());
+                }
+                match gm.load(Ordering::SeqCst) {
+                    1 => {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        (StatusCode::OK, Json(json!({"data": {"viewer": {"accounts": []}}})))
+                    }
+                    2 => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"errors": [{"message": format!("boom {ANALYTICS_TOKEN}")}]})),
+                    ),
+                    _ => {
+                        let val = rn.load(Ordering::SeqCst);
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "data": {
+                                    "viewer": {
+                                        "accounts": [{
+                                            "aiInferenceAdaptiveGroups": [
+                                                {"sum": {"totalNeurons": val}}
+                                            ]
+                                        }]
+                                    }
+                                }
+                            })),
+                        )
+                    }
+                }
+            }
+        }),
+    );
+    let gql_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gql_addr = gql_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(gql_listener, gql_app).await;
+    });
+    let gql_url = format!("http://{gql_addr}/graphql");
+
+    let gw_state = GatewayServerState::new(GatewayReply::ChatOk {
+        text: "cf-fast-ok".into(),
+        cache_status: Some("MISS".into()),
+        prompt_tokens: 100,
+        completion_tokens: 100,
+    });
+    let gw_base = spawn_cf_gateway_server(gw_state.clone()).await;
+    let (own_base, own_state) = spawn_own_server("own-after-reconcile-cap").await;
+
+    let clock_ms = Arc::new(AtomicU64::new(DAY0_NOON_MS));
+    let clock_ref = Arc::clone(&clock_ms);
+
+    // Part A: Hanging/failing GraphQL server MUST NOT add any blocking latency to live hot path!
+    gql_mode.store(1, Ordering::SeqCst); // hang for 5s
+    let driver = DirectApiDriver::new(DirectApiConfig {
+        base_url: Some(own_base),
+        default_model: Some("own-m".into()),
+        cloudflare_ai_gateway: Some(CloudflareAiGatewayConfig {
+            account_id: Some("acct_gql".into()),
+            gateway_id: Some("gw_gql".into()),
+            gateway_base_url: Some(gw_base),
+            reconcile_interval_secs: 60,
+            graphql_endpoint_url: Some(gql_url),
+            ..CloudflareAiGatewayConfig::default()
+        }),
+        ..DirectApiConfig::default()
+    })
+    .with_clock(Arc::new(move || clock_ref.load(Ordering::SeqCst)))
+    .with_env_lookup(Arc::new(|k: &str| match k {
+        "CLOUDFLARE_ANALYTICS_API_TOKEN" => Some(ANALYTICS_TOKEN.into()),
+        _ => None,
+    }))
+    .with_reconcile_timeout(Duration::from_millis(200));
+
+    let started = Instant::now();
+    let mut s1 = driver.start_session(base_ctx("s-gql-hot")).await.unwrap();
+    let out1 = s1.prompt("hot path latency check").await.unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(out1.text, "cf-fast-ok");
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "live request must NEVER block on hanging GraphQL reconciler (took {elapsed:?})"
+    );
+
+    // Part B: HTTP 500 from GraphQL fails cleanly with redacted error and does not disrupt hot path
+    gql_mode.store(2, Ordering::SeqCst);
+    let err_500 = driver.reconcile_free_tier_quota_once().await.unwrap_err();
+    assert!(!err_500.contains(ANALYTICS_TOKEN), "analytics token leaked in error: {err_500}");
+
+    // Part C: Monotonic high-water mark reconciliation
+    // Local has consumed 2_500 Neurons; lagged remote reports 1_000 -> MUST stay 2_500!
+    driver.free_tier_quota_tracker().reconcile_remote_usage(DAY0_NOON_MS, 2_500);
+    gql_mode.store(0, Ordering::SeqCst);
+    remote_neurons.store(1_000, Ordering::SeqCst);
+    let after_lag = driver.reconcile_free_tier_quota_once().await.unwrap();
+    assert_eq!(after_lag, Some(2_500));
+    assert_eq!(driver.free_tier_quota_snapshot().units_consumed_today, 2_500);
+    assert!(gql_auths.lock().unwrap().iter().any(|a| a == &format!("Bearer {ANALYTICS_TOKEN}")));
+    assert!(gql_dates.lock().unwrap().iter().any(|d| d == "2026-01-01"));
+
+    // Remote pulls up to 8_600 (past 8_500 safety cap!) -> trips local cap immediately!
+    remote_neurons.store(8_600, Ordering::SeqCst);
+    let after_pull = driver.reconcile_free_tier_quota_once().await.unwrap();
+    assert_eq!(after_pull, Some(8_600));
+    assert!(driver.free_tier_quota_snapshot().daily_exhausted);
+
+    let cf_before = gw_state.request_count();
+    let mut s2 = driver.start_session(base_ctx("s-gql-capped")).await.unwrap();
+    let out2 = s2.prompt("must skip cf now").await.unwrap();
+    assert_eq!(out2.text, "own-after-reconcile-cap");
+    assert_eq!(gw_state.request_count(), cf_before, "reconciled cap must skip CF with 0 calls");
+    assert_eq!(own_state.calls.load(Ordering::SeqCst), 1);
 }

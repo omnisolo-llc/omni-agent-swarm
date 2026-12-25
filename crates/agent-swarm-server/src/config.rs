@@ -728,7 +728,7 @@ mod tests {
                 let gw = d.cloudflare_ai_gateway.as_ref().expect("cloudflare_ai_gateway configured");
                 assert!(gw.enabled);
                 assert!(gw.free_tier_first);
-                assert_eq!(gw.daily_free_neurons_budget, Some(10_000));
+                assert_eq!(gw.daily_free_neurons_budget, Some(8_500));
                 assert_eq!(gw.cache_ttl_secs, Some(300));
                 assert_eq!(gw.free_tier_models, vec!["@cf/meta/llama-3.3-70b-instruct-fp8-fast"]);
             }
