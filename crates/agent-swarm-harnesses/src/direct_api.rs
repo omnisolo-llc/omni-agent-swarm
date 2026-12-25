@@ -4,12 +4,20 @@
 //! `direct_api` through one unified Protobuf RPC & SDK without duplicating
 //! HTTP/auth/retry/failover logic in every application.
 
+#[path = "cloudflare_ai_gateway.rs"]
+pub mod cloudflare_ai_gateway;
 #[path = "direct_api_net.rs"]
 mod net;
 #[cfg(test)]
 #[path = "direct_api_tests.rs"]
 mod tests;
 
+use self::cloudflare_ai_gateway::{
+    CF_GATEWAY_BASE_URL_ENV_KEYS, CloudflareAiGatewayConfig, GatewayFailureClass, PROVIDER_CLOUDFLARE_WORKERS_AI,
+    PROVIDER_DIRECT_API, ResolvedCloudflareGateway, classify_gateway_http_error, classify_gateway_transport_error,
+    collect_cf_secret_env, is_workers_ai_model, parse_cache_status, resolve_cloudflare_gateway,
+    resolve_quota_config_from_env,
+};
 use self::net::{
     ValidatingResolver, env_value, error_is_egress_blocked, is_loopback_url, join_endpoint, resolve_url_candidate,
     sanitize_single_line, session_env_value, validate_upstream_url,
@@ -19,11 +27,13 @@ use crate::driver::{
 };
 use crate::redact::scrub_error;
 use agent_swarm_core::{
-    CapsuleTurn, FenceToken, HarnessCapabilities, HarnessKind, Result, SessionCapsule, SessionId, SwarmError,
-    SwarmEventKind, TurnRole, Usage,
+    CapsuleTurn, ExecutionProvenance, FenceToken, HarnessCapabilities, HarnessKind, Result, SessionCapsule, SessionId,
+    SwarmError, SwarmEventKind, TurnRole, Usage, now_ms,
 };
+use agent_swarm_quota::{FreeTierAvailability, FreeTierQuotaSnapshot, FreeTierQuotaTracker};
 use agent_swarm_sandbox::{LeakRedactor, truncate_chars};
 use async_trait::async_trait;
+use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -58,7 +68,7 @@ const API_KEY_ENV_KEYS: &[&str] = &["OPENAI_API_KEY", "DIRECT_API_API_KEY"];
 /// endpoint URL (compared case-insensitively so no spelling of an override survives stripping).
 #[must_use]
 pub fn is_url_override_env_key(key: &str) -> bool {
-    [BASE_URL_ENV_KEYS, RESPONSES_URL_ENV_KEYS, CHAT_URL_ENV_KEYS]
+    [BASE_URL_ENV_KEYS, RESPONSES_URL_ENV_KEYS, CHAT_URL_ENV_KEYS, CF_GATEWAY_BASE_URL_ENV_KEYS]
         .iter()
         .flat_map(|keys| keys.iter())
         .any(|k| k.eq_ignore_ascii_case(key))
@@ -139,12 +149,17 @@ pub struct DirectApiConfig {
     /// fail-closed). Loopback local inference endpoints do not require a key.
     #[serde(default)]
     pub allow_unauthenticated: bool,
-    /// Allow per-session `ctx.env` URL overrides (`DIRECT_API_*_URL`, `OPENAI_*_URL`)
-    /// (default: `false`, fail-closed). Even when enabled, a session-supplied URL never
-    /// falls back to host process API keys and requires `allow_private_endpoints = true`
-    /// for loopback targets.
+    /// Allow per-session `ctx.env` URL overrides (`DIRECT_API_*_URL`, `OPENAI_*_URL`,
+    /// `CLOUDFLARE_AI_GATEWAY_BASE_URL`) (default: `false`, fail-closed). Even when enabled,
+    /// a session-supplied URL never falls back to host process API keys and requires
+    /// `allow_private_endpoints = true` for loopback targets.
     #[serde(default)]
     pub allow_env_url_override: bool,
+    /// Optional Cloudflare AI Gateway + Workers AI free-quota-first routing configuration.
+    /// When `None`, Cloudflare AI Gateway stays opted out unless `CLOUDFLARE_ACCOUNT_ID`,
+    /// `CLOUDFLARE_AI_GATEWAY_ID`, and a Cloudflare token are configured in the daemon env.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloudflare_ai_gateway: Option<CloudflareAiGatewayConfig>,
 }
 
 fn default_timeout_secs() -> u64 {
@@ -164,21 +179,57 @@ impl Default for DirectApiConfig {
             allow_private_endpoints: false,
             allow_unauthenticated: false,
             allow_env_url_override: false,
+            cloudflare_ai_gateway: None,
         }
     }
 }
 
-/// In-process OpenAI-compatible HTTP harness driver.
-#[derive(Debug, Clone)]
+type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// In-process OpenAI-compatible HTTP harness driver with optional free-quota-first
+/// Cloudflare AI Gateway routing and deterministic failover to own tokens.
+#[derive(Clone)]
 pub struct DirectApiDriver {
     cfg: DirectApiConfig,
+    free_tier_quota: Arc<FreeTierQuotaTracker>,
+    clock: ClockFn,
+}
+
+impl std::fmt::Debug for DirectApiDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectApiDriver")
+            .field("cfg", &self.cfg)
+            .field("free_tier_quota", &self.free_tier_quota.snapshot((self.clock)()))
+            .finish()
+    }
 }
 
 impl DirectApiDriver {
     /// Construct a new driver from `cfg`.
     #[must_use]
     pub fn new(cfg: DirectApiConfig) -> Self {
-        Self { cfg }
+        let quota_cfg = resolve_quota_config_from_env(cfg.cloudflare_ai_gateway.as_ref());
+        Self { cfg, free_tier_quota: Arc::new(FreeTierQuotaTracker::new(quota_cfg)), clock: Arc::new(now_ms) }
+    }
+
+    /// Override the wall-clock source (ms since Unix epoch) used for UTC-day
+    /// free-quota rollover and transient backoff windows.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Return a handle to the shared free-tier quota tracker.
+    #[must_use]
+    pub fn free_tier_quota_tracker(&self) -> Arc<FreeTierQuotaTracker> {
+        Arc::clone(&self.free_tier_quota)
+    }
+
+    /// Snapshot the current free-tier quota and circuit-breaker state.
+    #[must_use]
+    pub fn free_tier_quota_snapshot(&self) -> FreeTierQuotaSnapshot {
+        self.free_tier_quota.snapshot((self.clock)())
     }
 }
 
@@ -201,7 +252,12 @@ impl AgentHarnessDriver for DirectApiDriver {
     }
 
     async fn start_session(&self, ctx: SessionContext) -> Result<Box<dyn LiveSession>> {
-        let session = DirectApiSession::from_context(&self.cfg, ctx)?;
+        let session = DirectApiSession::from_context_with_tracker(
+            &self.cfg,
+            ctx,
+            Arc::clone(&self.free_tier_quota),
+            Arc::clone(&self.clock),
+        )?;
         Ok(Box::new(session))
     }
 
@@ -213,7 +269,12 @@ impl AgentHarnessDriver for DirectApiDriver {
     /// the caller-composed first prompt, which would otherwise drop the imported history.
     async fn import_capsule(&self, ctx: SessionContext, capsule: &SessionCapsule) -> Result<ImportedSession> {
         let (report, envelope) = capsule.plan_import(&self.kind(), false, DEFAULT_ENVELOPE_BYTES);
-        let mut session = DirectApiSession::from_context(&self.cfg, ctx)?;
+        let mut session = DirectApiSession::from_context_with_tracker(
+            &self.cfg,
+            ctx,
+            Arc::clone(&self.free_tier_quota),
+            Arc::clone(&self.clock),
+        )?;
         session.import_envelope = envelope;
         Ok(ImportedSession { session: Box::new(session), report, preamble: None })
     }
@@ -226,6 +287,11 @@ struct DirectApiSession {
     chat_url: String,
     api_key: Option<String>,
     model: String,
+    own_provider_ready: bool,
+    explicit_cf_model: Option<String>,
+    cf_gateway: Option<ResolvedCloudflareGateway>,
+    free_tier_quota: Arc<FreeTierQuotaTracker>,
+    clock: ClockFn,
     reasoning_effort: Option<String>,
     wire_api: DirectApiWireApi,
     system_prompt: Option<String>,
@@ -242,11 +308,32 @@ struct DirectApiSession {
 }
 
 impl DirectApiSession {
-    fn from_context(cfg: &DirectApiConfig, ctx: SessionContext) -> Result<Self> {
-        Self::from_context_with_host_env(cfg, ctx, |key| std::env::var(key).ok())
+    fn from_context_with_tracker(
+        cfg: &DirectApiConfig,
+        ctx: SessionContext,
+        free_tier_quota: Arc<FreeTierQuotaTracker>,
+        clock: ClockFn,
+    ) -> Result<Self> {
+        Self::from_context_full(cfg, ctx, |key| std::env::var(key).ok(), free_tier_quota, clock)
     }
 
+    #[cfg(test)]
     fn from_context_with_host_env<F>(cfg: &DirectApiConfig, ctx: SessionContext, host_env: F) -> Result<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let quota =
+            Arc::new(FreeTierQuotaTracker::new(resolve_quota_config_from_env(cfg.cloudflare_ai_gateway.as_ref())));
+        Self::from_context_full(cfg, ctx, host_env, quota, Arc::new(now_ms))
+    }
+
+    fn from_context_full<F>(
+        cfg: &DirectApiConfig,
+        ctx: SessionContext,
+        host_env: F,
+        free_tier_quota: Arc<FreeTierQuotaTracker>,
+        clock: ClockFn,
+    ) -> Result<Self>
     where
         F: Fn(&str) -> Option<String>,
     {
@@ -266,6 +353,15 @@ impl DirectApiSession {
             resolve_url_candidate(cfg.chat_url.as_deref(), &ctx.env, &host_env, CHAT_URL_ENV_KEYS, allow_override)
                 .unwrap_or_else(|| (join_endpoint(&base_raw, "chat/completions"), base_from_ctx));
 
+        let cf_base_from_ctx = resolve_url_candidate(
+            cfg.cloudflare_ai_gateway.as_ref().and_then(|c| c.gateway_base_url.as_deref()),
+            &ctx.env,
+            &host_env,
+            CF_GATEWAY_BASE_URL_ENV_KEYS,
+            allow_override,
+        )
+        .is_some_and(|(_, from_ctx)| from_ctx);
+
         // A session-supplied URL never receives a host process API key, and may only target
         // loopback when the operator also allows private endpoints.
         let api_key_raw = if responses_from_ctx || chat_from_ctx {
@@ -273,11 +369,25 @@ impl DirectApiSession {
         } else {
             env_value(&ctx.env, &host_env, API_KEY_ENV_KEYS)
         };
-        // Host process keys are not part of `ctx.env`, so register the key explicitly.
-        let key_secret: BTreeMap<String, String> =
+        // Host process keys (both own-provider and Cloudflare) are not part of `ctx.env`, so
+        // register every secret explicitly before any validation error can be returned.
+        let mut key_secrets: BTreeMap<String, String> =
             api_key_raw.iter().map(|k| ("DIRECT_API_API_KEY".to_owned(), k.trim().to_owned())).collect();
-        let redactor = ctx.effective_redactor(Some(&key_secret));
+        key_secrets.extend(collect_cf_secret_env(&ctx.env, &host_env, cf_base_from_ctx));
+        let redactor = ctx.effective_redactor(Some(&key_secrets));
         let scrub = |e: SwarmError| scrub_error(&redactor, e);
+
+        let cf_gateway = resolve_cloudflare_gateway(
+            cfg.cloudflare_ai_gateway.as_ref(),
+            &ctx.env,
+            &host_env,
+            &ctx.metadata,
+            cfg.allow_private_endpoints,
+            cfg.allow_unauthenticated,
+            allow_override,
+            &redactor,
+        )
+        .map_err(&scrub)?;
 
         let responses_allow_loopback = !responses_from_ctx || cfg.allow_private_endpoints;
         let chat_allow_loopback = !chat_from_ctx || cfg.allow_private_endpoints;
@@ -296,24 +406,46 @@ impl DirectApiSession {
             ));
         }
         let is_loopback = is_loopback_url(&responses_url) && is_loopback_url(&chat_url);
-        if api_key.is_none() && !is_loopback && !cfg.allow_unauthenticated {
+        let has_own_auth = api_key.is_some() || is_loopback || cfg.allow_unauthenticated;
+        if !has_own_auth && cf_gateway.is_none() {
             return Err(SwarmError::Harness(
                 "direct_api requires OPENAI_API_KEY (or DIRECT_API_API_KEY) for remote endpoints".into(),
             ));
         }
 
         let non_blank = |s: &&str| !s.trim().is_empty();
-        let model_raw = ctx
-            .model
+        let ctx_model = ctx.model.as_deref().filter(non_blank).map(|m| sanitize_single_line(m, "model")).transpose()?;
+        let explicit_cf_model = ctx_model.as_ref().filter(|m| is_workers_ai_model(m)).cloned();
+        let fallback_own_model = cfg
+            .default_model
             .as_deref()
             .filter(non_blank)
-            .or(cfg.default_model.as_deref().filter(non_blank))
             .map(ToOwned::to_owned)
             .or_else(|| env_value(&ctx.env, &host_env, &["DIRECT_API_MODEL", "OPENAI_MODEL"]))
-            .ok_or_else(|| {
-                SwarmError::InvalidRequest("direct_api requires a model (TaskRequest.model or default_model)".into())
-            })?;
-        let model = sanitize_single_line(&model_raw, "model")?;
+            .map(|raw| sanitize_single_line(&raw, "model"))
+            .transpose()?;
+
+        let own_model = match (&ctx_model, &fallback_own_model, &cf_gateway) {
+            (Some(m), Some(fallback), Some(_)) if is_workers_ai_model(m) && !is_workers_ai_model(fallback) => {
+                Some(fallback.clone())
+            }
+            (Some(m), _, _) => Some(m.clone()),
+            (None, Some(fallback), _) => Some(fallback.clone()),
+            (None, None, _) => None,
+        };
+
+        let (model, own_provider_ready) = match own_model {
+            Some(m) => (m, has_own_auth),
+            None => {
+                if let Some(ref gw) = cf_gateway {
+                    (gw.free_tier_models.first().cloned().unwrap_or_default(), false)
+                } else {
+                    return Err(SwarmError::InvalidRequest(
+                        "direct_api requires a model (TaskRequest.model or default_model)".into(),
+                    ));
+                }
+            }
+        };
 
         let reasoning_effort = ctx
             .metadata
@@ -355,8 +487,9 @@ impl DirectApiSession {
         };
 
         let timeout = Duration::from_secs(cfg.request_timeout_secs.clamp(5, 1800));
-        let resolver =
-            ValidatingResolver::new(cfg.allow_private_endpoints, responses_allow_loopback || chat_allow_loopback);
+        let allow_loopback =
+            responses_allow_loopback || chat_allow_loopback || cf_gateway.as_ref().is_some_and(|g| g.allow_loopback);
+        let resolver = ValidatingResolver::new(cfg.allow_private_endpoints, allow_loopback);
         let http = reqwest::Client::builder()
             .timeout(timeout)
             .connect_timeout(timeout.min(Duration::from_secs(30)))
@@ -376,6 +509,11 @@ impl DirectApiSession {
             chat_url,
             api_key,
             model,
+            own_provider_ready,
+            explicit_cf_model,
+            cf_gateway,
+            free_tier_quota,
+            clock,
             reasoning_effort,
             wire_api,
             system_prompt,
@@ -412,7 +550,7 @@ impl DirectApiSession {
         }
     }
 
-    async fn call_responses(&self, user_text: &str) -> std::result::Result<TurnOutcome, UpstreamCallError> {
+    fn build_responses_body(&self, model: &str, user_text: &str) -> Value {
         let mut input_items = Vec::new();
         for (role, text) in &self.history {
             let role_str = match role {
@@ -425,7 +563,7 @@ impl DirectApiSession {
         input_items.push(json!({ "role": "user", "content": user_text }));
 
         let mut body = json!({
-            "model": self.model,
+            "model": model,
             "input": input_items,
         });
         if let Some(ref sys) = self.system_prompt {
@@ -444,23 +582,16 @@ impl DirectApiSession {
                 }
             });
         }
-
-        let (status, retry_after_ms, raw) = self.post_json(&self.responses_url, &body).await?;
-        if !status.is_success() {
-            return Err(classify_http_error("responses", status.as_u16(), retry_after_ms, &raw, &self.redactor));
-        }
-
-        let parsed: Value = serde_json::from_slice(&raw)
-            .map_err(|e| UpstreamCallError::fatal(SwarmError::Protocol(format!("responses invalid JSON: {e}"))))?;
-        let text = extract_responses_text(&parsed).ok_or_else(|| {
-            UpstreamCallError::fatal(SwarmError::Protocol("responses payload missing assistant text".into()))
-        })?;
-        let usage = extract_usage(&parsed);
-        let stop_reason = self.redactor.redact(parsed.get("status").and_then(Value::as_str).unwrap_or("end_turn"));
-        Ok(TurnOutcome { text: self.redactor.redact(&text), stop_reason, usage, ..TurnOutcome::default() })
+        body
     }
 
-    async fn call_chat_completions(&self, user_text: &str) -> std::result::Result<TurnOutcome, UpstreamCallError> {
+    fn build_chat_body(
+        &self,
+        model: &str,
+        user_text: &str,
+        include_reasoning_effort: bool,
+        include_json_schema: bool,
+    ) -> Value {
         let mut messages = Vec::new();
         if let Some(ref sys) = self.system_prompt {
             messages.push(json!({ "role": "system", "content": sys }));
@@ -476,13 +607,13 @@ impl DirectApiSession {
         messages.push(json!({ "role": "user", "content": user_text }));
 
         let mut body = json!({
-            "model": self.model,
+            "model": model,
             "messages": messages,
         });
-        if let Some(ref effort) = self.reasoning_effort {
+        if include_reasoning_effort && let Some(ref effort) = self.reasoning_effort {
             body["reasoning_effort"] = Value::String(effort.clone());
         }
-        if let Some((ref name, ref schema)) = self.json_schema {
+        if include_json_schema && let Some((ref name, ref schema)) = self.json_schema {
             body["response_format"] = json!({
                 "type": "json_schema",
                 "json_schema": {
@@ -492,12 +623,50 @@ impl DirectApiSession {
                 }
             });
         }
+        body
+    }
 
-        let (status, retry_after_ms, raw) = self.post_json(&self.chat_url, &body).await?;
+    async fn call_responses_at(
+        &self,
+        url: &str,
+        bearer: Option<&str>,
+        extra_headers: Option<&HeaderMap>,
+        user_text: &str,
+    ) -> std::result::Result<(TurnOutcome, (bool, Option<String>)), UpstreamCallError> {
+        let body = self.build_responses_body(&self.model, user_text);
+        let (status, retry_after_ms, cache_info, raw) = self.post_json(url, &body, bearer, extra_headers).await?;
+        if !status.is_success() {
+            return Err(classify_http_error("responses", status.as_u16(), retry_after_ms, &raw, &self.redactor));
+        }
+        let parsed: Value = serde_json::from_slice(&raw)
+            .map_err(|e| UpstreamCallError::fatal(SwarmError::Protocol(format!("responses invalid JSON: {e}"))))?;
+        let text = extract_responses_text(&parsed).ok_or_else(|| {
+            UpstreamCallError::fatal(SwarmError::Protocol("responses payload missing assistant text".into()))
+        })?;
+        let usage = extract_usage(&parsed);
+        let stop_reason = self.redactor.redact(parsed.get("status").and_then(Value::as_str).unwrap_or("end_turn"));
+        Ok((
+            TurnOutcome { text: self.redactor.redact(&text), stop_reason, usage, ..TurnOutcome::default() },
+            cache_info,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_chat_completions_at(
+        &self,
+        url: &str,
+        model: &str,
+        bearer: Option<&str>,
+        extra_headers: Option<&HeaderMap>,
+        include_reasoning_effort: bool,
+        include_json_schema: bool,
+        user_text: &str,
+    ) -> std::result::Result<(TurnOutcome, (bool, Option<String>)), UpstreamCallError> {
+        let body = self.build_chat_body(model, user_text, include_reasoning_effort, include_json_schema);
+        let (status, retry_after_ms, cache_info, raw) = self.post_json(url, &body, bearer, extra_headers).await?;
         if !status.is_success() {
             return Err(classify_http_error("chat/completions", status.as_u16(), retry_after_ms, &raw, &self.redactor));
         }
-
         let parsed: Value = serde_json::from_slice(&raw).map_err(|e| {
             UpstreamCallError::fatal(SwarmError::Protocol(format!("chat/completions invalid JSON: {e}")))
         })?;
@@ -513,17 +682,314 @@ impl DirectApiSession {
             .and_then(Value::as_str)
             .unwrap_or("end_turn");
         let stop_reason = self.redactor.redact(raw_stop);
-        Ok(TurnOutcome { text: self.redactor.redact(&text), stop_reason, usage, ..TurnOutcome::default() })
+        Ok((
+            TurnOutcome { text: self.redactor.redact(&text), stop_reason, usage, ..TurnOutcome::default() },
+            cache_info,
+        ))
+    }
+
+    async fn call_own_provider_at(
+        &self,
+        responses_url: &str,
+        chat_url: &str,
+        extra_headers: Option<&HeaderMap>,
+        user_text: &str,
+    ) -> std::result::Result<(TurnOutcome, (bool, Option<String>)), UpstreamCallError> {
+        let bearer = self.api_key.as_deref();
+        match self.wire_api {
+            DirectApiWireApi::Responses => {
+                self.call_responses_at(responses_url, bearer, extra_headers, user_text).await
+            }
+            DirectApiWireApi::ChatCompletions => {
+                self.call_chat_completions_at(chat_url, &self.model, bearer, extra_headers, true, true, user_text).await
+            }
+            DirectApiWireApi::Auto => match self
+                .call_responses_at(responses_url, bearer, extra_headers, user_text)
+                .await
+            {
+                Ok(out) => Ok(out),
+                Err(err) if err.retry_chat_completions => {
+                    self.call_chat_completions_at(chat_url, &self.model, bearer, extra_headers, true, true, user_text)
+                        .await
+                }
+                Err(err) => Err(err),
+            },
+        }
+    }
+
+    async fn try_cloudflare_free_tier(
+        &self,
+        gw: &ResolvedCloudflareGateway,
+        user_text: &str,
+    ) -> std::result::Result<TurnOutcome, FreeTierAttemptOutcome> {
+        let now = (self.clock)();
+        if self.reasoning_effort.is_some() && !gw.allow_reasoning_effort_on_free_tier {
+            let reason = "unsupported_capability:reasoning_effort".to_owned();
+            self.free_tier_quota.record_fallback(now, &reason);
+            return Err(FreeTierAttemptOutcome::Failover { reason, free_quota_exhausted: false, retry_after_ms: None });
+        }
+        if self.json_schema.is_some() && !gw.allow_json_schema_on_free_tier {
+            let reason = "unsupported_capability:json_schema".to_owned();
+            self.free_tier_quota.record_fallback(now, &reason);
+            return Err(FreeTierAttemptOutcome::Failover { reason, free_quota_exhausted: false, retry_after_ms: None });
+        }
+
+        match self.free_tier_quota.check_availability(now) {
+            FreeTierAvailability::Available => {}
+            FreeTierAvailability::DailyQuotaExhausted { reset_at_ms, reason } => {
+                let full_reason = format!("free_quota_exhausted:{reason}");
+                self.free_tier_quota.record_fallback(now, &full_reason);
+                return Err(FreeTierAttemptOutcome::Failover {
+                    reason: full_reason,
+                    free_quota_exhausted: true,
+                    retry_after_ms: Some(reset_at_ms.saturating_sub(now)),
+                });
+            }
+            FreeTierAvailability::TransientCooldown { retry_at_ms, reason } => {
+                let full_reason = format!("gateway_cooldown:{reason}");
+                self.free_tier_quota.record_fallback(now, &full_reason);
+                return Err(FreeTierAttemptOutcome::Failover {
+                    reason: full_reason,
+                    free_quota_exhausted: false,
+                    retry_after_ms: Some(retry_at_ms.saturating_sub(now)),
+                });
+            }
+        }
+
+        let mut candidate_models: Vec<String> = Vec::with_capacity(gw.free_tier_models.len() + 1);
+        if let Some(ref explicit) = self.explicit_cf_model {
+            candidate_models.push(gw.endpoint_mode.normalize_model(explicit));
+        }
+        for m in &gw.free_tier_models {
+            let norm = gw.endpoint_mode.normalize_model(m);
+            if !candidate_models.contains(&norm) {
+                candidate_models.push(norm);
+            }
+        }
+
+        let mut last_reason = "cloudflare_free_tier_unavailable".to_owned();
+        for (idx, model_name) in candidate_models.iter().enumerate() {
+            let body = self.build_chat_body(
+                model_name,
+                user_text,
+                gw.allow_reasoning_effort_on_free_tier,
+                gw.allow_json_schema_on_free_tier,
+            );
+            let resp =
+                self.post_json(&gw.free_tier_chat_url, &body, gw.api_token.as_deref(), Some(&gw.gateway_headers)).await;
+            let (status, retry_after_ms, (cache_hit, cache_status), raw) = match resp {
+                Ok(ok) => ok,
+                Err(err) => {
+                    if matches!(err.err, SwarmError::Cancelled | SwarmError::EgressBlocked(_)) {
+                        return Err(FreeTierAttemptOutcome::Fatal(err.err));
+                    }
+                    let failure = classify_gateway_transport_error(&err.err.to_string(), &self.redactor);
+                    if let GatewayFailureClass::Transient { retry_after_ms, reason } = failure {
+                        self.free_tier_quota.record_transient_failure(now, retry_after_ms, &reason);
+                        self.emit_fallback_log(&reason);
+                        return Err(FreeTierAttemptOutcome::Failover {
+                            reason,
+                            free_quota_exhausted: false,
+                            retry_after_ms,
+                        });
+                    }
+                    return Err(FreeTierAttemptOutcome::Fatal(err.err));
+                }
+            };
+
+            if status.is_success() {
+                let parsed: Value = match serde_json::from_slice(&raw) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let reason = format!("cloudflare_invalid_json: {e}");
+                        self.free_tier_quota.record_transient_failure(now, None, &reason);
+                        self.emit_fallback_log(&reason);
+                        return Err(FreeTierAttemptOutcome::Failover {
+                            reason,
+                            free_quota_exhausted: false,
+                            retry_after_ms: None,
+                        });
+                    }
+                };
+                let Some(text) = extract_chat_text(&parsed) else {
+                    let reason = "cloudflare_missing_assistant_content".to_owned();
+                    self.free_tier_quota.record_transient_failure(now, None, &reason);
+                    self.emit_fallback_log(&reason);
+                    return Err(FreeTierAttemptOutcome::Failover {
+                        reason,
+                        free_quota_exhausted: false,
+                        retry_after_ms: None,
+                    });
+                };
+                let usage = extract_usage(&parsed);
+                let raw_stop = parsed
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .and_then(|c| c.first())
+                    .and_then(|c| c.get("finish_reason"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("end_turn");
+                let stop_reason = self.redactor.redact(raw_stop);
+                self.free_tier_quota.record_success(now, cache_hit, usage.input_tokens, usage.output_tokens);
+                let snap = self.free_tier_quota.snapshot(now);
+                return Ok(TurnOutcome {
+                    text: self.redactor.redact(&text),
+                    stop_reason,
+                    usage,
+                    provenance: Some(ExecutionProvenance {
+                        provider_used: Some(PROVIDER_CLOUDFLARE_WORKERS_AI.to_owned()),
+                        model_used: Some(model_name.clone()),
+                        gateway_cache_hit: cache_hit,
+                        gateway_cache_status: cache_status,
+                        fallback_reason: None,
+                        free_quota_exhausted: snap.daily_exhausted,
+                    }),
+                    ..TurnOutcome::default()
+                });
+            }
+
+            match classify_gateway_http_error(status.as_u16(), retry_after_ms, &raw, &self.redactor) {
+                GatewayFailureClass::DailyQuotaExhausted { reason } => {
+                    let reset_at_ms = self.free_tier_quota.record_daily_exhaustion(now, &reason);
+                    self.emit_fallback_log(&reason);
+                    return Err(FreeTierAttemptOutcome::Failover {
+                        reason,
+                        free_quota_exhausted: true,
+                        retry_after_ms: Some(reset_at_ms.saturating_sub(now)),
+                    });
+                }
+                GatewayFailureClass::Transient { retry_after_ms, reason } => {
+                    self.free_tier_quota.record_transient_failure(now, retry_after_ms, &reason);
+                    self.emit_fallback_log(&reason);
+                    return Err(FreeTierAttemptOutcome::Failover {
+                        reason,
+                        free_quota_exhausted: false,
+                        retry_after_ms,
+                    });
+                }
+                GatewayFailureClass::AuthOrConfig { reason } => {
+                    self.free_tier_quota.record_transient_failure(now, None, &reason);
+                    self.emit_fallback_log(&reason);
+                    return Err(FreeTierAttemptOutcome::Failover {
+                        reason,
+                        free_quota_exhausted: false,
+                        retry_after_ms: None,
+                    });
+                }
+                GatewayFailureClass::UnsupportedCapability { model_not_found, reason } => {
+                    last_reason = reason;
+                    if model_not_found && idx + 1 < candidate_models.len() {
+                        continue;
+                    }
+                    self.free_tier_quota.record_fallback(now, &last_reason);
+                    self.emit_fallback_log(&last_reason);
+                    return Err(FreeTierAttemptOutcome::Failover {
+                        reason: last_reason,
+                        free_quota_exhausted: false,
+                        retry_after_ms: None,
+                    });
+                }
+            }
+        }
+
+        self.free_tier_quota.record_fallback(now, &last_reason);
+        Err(FreeTierAttemptOutcome::Failover { reason: last_reason, free_quota_exhausted: false, retry_after_ms: None })
+    }
+
+    fn emit_fallback_log(&self, reason: &str) {
+        let _ = self.events_tx.send(SwarmEventKind::Log {
+            level: "info".into(),
+            message: self.redactor.redact(&format!("cloudflare_ai_gateway failover to own provider: {reason}")),
+        });
+    }
+
+    async fn prompt_with_cloudflare_gateway(
+        &self,
+        gw: &ResolvedCloudflareGateway,
+        user_text: &str,
+    ) -> std::result::Result<TurnOutcome, UpstreamCallError> {
+        let mut fallback_reason: Option<String> = None;
+        let mut free_quota_exhausted = self.free_tier_quota.snapshot((self.clock)()).daily_exhausted;
+        let mut free_retry_after_ms: Option<u64> = None;
+
+        if gw.free_tier_first {
+            match self.try_cloudflare_free_tier(gw, user_text).await {
+                Ok(outcome) => return Ok(outcome),
+                Err(FreeTierAttemptOutcome::Fatal(err)) => return Err(UpstreamCallError::fatal(err)),
+                Err(FreeTierAttemptOutcome::Failover { reason, free_quota_exhausted: ex, retry_after_ms }) => {
+                    fallback_reason = Some(reason);
+                    free_quota_exhausted = ex;
+                    free_retry_after_ms = retry_after_ms;
+                }
+            }
+        }
+
+        if !self.own_provider_ready {
+            if free_quota_exhausted {
+                return Err(UpstreamCallError::fatal(SwarmError::QuotaExhausted {
+                    retry_after_ms: free_retry_after_ms,
+                }));
+            }
+            let detail = fallback_reason.unwrap_or_else(|| "no own-token fallback provider configured".into());
+            return Err(UpstreamCallError::fatal(SwarmError::Harness(self.redactor.redact(&detail))));
+        }
+
+        if let Some(ref proxy) = gw.proxy_own_provider {
+            match self
+                .call_own_provider_at(&proxy.responses_url, &proxy.chat_url, Some(&gw.gateway_headers), user_text)
+                .await
+            {
+                Ok((mut outcome, (cache_hit, cache_status))) => {
+                    outcome.provenance = Some(ExecutionProvenance {
+                        provider_used: Some(format!("cloudflare_ai_gateway:{}", proxy.slug)),
+                        model_used: Some(self.model.clone()),
+                        gateway_cache_hit: cache_hit,
+                        gateway_cache_status: cache_status,
+                        fallback_reason,
+                        free_quota_exhausted,
+                    });
+                    return Ok(outcome);
+                }
+                Err(err) if err.retry_direct_on_gateway_error => {
+                    let proxy_note = format!("gateway_proxy_failed: {}", err.err);
+                    self.emit_fallback_log(&proxy_note);
+                    fallback_reason = Some(match fallback_reason {
+                        Some(prev) => format!("{prev}; {proxy_note}"),
+                        None => proxy_note,
+                    });
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let (mut outcome, _) = self.call_own_provider_at(&self.responses_url, &self.chat_url, None, user_text).await?;
+        outcome.provenance = Some(ExecutionProvenance {
+            provider_used: Some(PROVIDER_DIRECT_API.to_owned()),
+            model_used: Some(self.model.clone()),
+            gateway_cache_hit: false,
+            gateway_cache_status: None,
+            fallback_reason,
+            free_quota_exhausted,
+        });
+        Ok(outcome)
     }
 
     async fn post_json(
         &self,
         url: &str,
         body: &Value,
-    ) -> std::result::Result<(reqwest::StatusCode, Option<u64>, Vec<u8>), UpstreamCallError> {
+        bearer: Option<&str>,
+        extra_headers: Option<&HeaderMap>,
+    ) -> std::result::Result<(reqwest::StatusCode, Option<u64>, (bool, Option<String>), Vec<u8>), UpstreamCallError>
+    {
         let mut req = self.http.post(url).json(body);
-        if let Some(ref key) = self.api_key {
+        if let Some(key) = bearer {
             req = req.bearer_auth(key);
+        }
+        if let Some(hdrs) = extra_headers {
+            for (name, val) in hdrs {
+                req = req.header(name, val);
+            }
         }
         let mut resp = tokio::select! {
             biased;
@@ -532,10 +998,11 @@ impl DirectApiSession {
                 let blocked = error_is_egress_blocked(&e);
                 let msg = self.redactor.redact(&format!("direct_api transport error: {}", e.without_url()));
                 let err = if blocked { SwarmError::EgressBlocked(msg) } else { SwarmError::Harness(msg) };
-                UpstreamCallError::fatal(err)
+                UpstreamCallError { err, retry_chat_completions: false, retry_direct_on_gateway_error: !blocked }
             })?,
         };
         let status = resp.status();
+        let cache_info = parse_cache_status(resp.headers());
         let retry_after_ms = resp
             .headers()
             .get(reqwest::header::RETRY_AFTER)
@@ -560,7 +1027,11 @@ impl DirectApiSession {
                 () = self.cancel.cancelled() => return Err(UpstreamCallError::fatal(SwarmError::Cancelled)),
                 res = resp.chunk() => res.map_err(|e| {
                     let msg = self.redactor.redact(&format!("direct_api body read error: {}", e.without_url()));
-                    UpstreamCallError::fatal(SwarmError::Harness(msg))
+                    UpstreamCallError {
+                        err: SwarmError::Harness(msg),
+                        retry_chat_completions: false,
+                        retry_direct_on_gateway_error: true,
+                    }
                 })?,
             };
             let Some(chunk) = next else { break };
@@ -571,8 +1042,13 @@ impl DirectApiSession {
             }
             buf.extend_from_slice(&chunk);
         }
-        Ok((status, retry_after_ms, buf))
+        Ok((status, retry_after_ms, cache_info, buf))
     }
+}
+
+enum FreeTierAttemptOutcome {
+    Failover { reason: String, free_quota_exhausted: bool, retry_after_ms: Option<u64> },
+    Fatal(SwarmError),
 }
 
 #[async_trait]
@@ -606,14 +1082,12 @@ impl LiveSession for DirectApiSession {
             None => first_turn_prompt.unwrap_or(text).to_owned(),
         };
 
-        let res = match self.wire_api {
-            DirectApiWireApi::Responses => self.call_responses(&effective_user).await,
-            DirectApiWireApi::ChatCompletions => self.call_chat_completions(&effective_user).await,
-            DirectApiWireApi::Auto => match self.call_responses(&effective_user).await {
-                Ok(out) => Ok(out),
-                Err(err) if err.retry_chat_completions => self.call_chat_completions(&effective_user).await,
-                Err(err) => Err(err),
-            },
+        let res = match &self.cf_gateway {
+            Some(gw) => self.prompt_with_cloudflare_gateway(gw, &effective_user).await,
+            None => self
+                .call_own_provider_at(&self.responses_url, &self.chat_url, None, &effective_user)
+                .await
+                .map(|(out, _)| out),
         };
 
         match res {
@@ -663,11 +1137,12 @@ impl LiveSession for DirectApiSession {
 struct UpstreamCallError {
     err: SwarmError,
     retry_chat_completions: bool,
+    retry_direct_on_gateway_error: bool,
 }
 
 impl UpstreamCallError {
     fn fatal(err: SwarmError) -> Self {
-        Self { err, retry_chat_completions: false }
+        Self { err, retry_chat_completions: false, retry_direct_on_gateway_error: false }
     }
 }
 
@@ -692,9 +1167,11 @@ fn classify_http_error(
     }
 
     let retry_chat_completions = endpoint_label == "responses" && matches!(status, 400 | 404 | 405 | 422 | 501);
+    let retry_direct_on_gateway_error = matches!(status, 500 | 502 | 503 | 504 | 520..=530);
     UpstreamCallError {
         err: SwarmError::Harness(format!("direct_api {endpoint_label} HTTP {status}: {snippet}")),
         retry_chat_completions,
+        retry_direct_on_gateway_error,
     }
 }
 

@@ -6,8 +6,8 @@ use crate::read_policy::{
 };
 use crate::redact::{RedactedMcpList, extend_redactor};
 use agent_swarm_core::{
-    FenceToken, HarnessCapabilities, HarnessKind, IdentityWrapper, LossReport, PermissionMode, ProcessWrapper,
-    RedactedMap, Result, SessionCapsule, SessionId, SwarmEventKind, Usage,
+    ExecutionProvenance, FenceToken, HarnessCapabilities, HarnessKind, IdentityWrapper, LossReport, PermissionMode,
+    ProcessWrapper, RedactedMap, Result, SessionCapsule, SessionId, SwarmEventKind, Usage,
 };
 use agent_swarm_sandbox::LeakRedactor;
 use async_trait::async_trait;
@@ -803,6 +803,9 @@ pub struct TurnOutcome {
     /// Distinct web-search tool invocations observed during the turn.
     #[serde(default)]
     pub web_searches_count: u32,
+    /// Optional routing / gateway provenance (provider used, cache hit, fallback reason).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ExecutionProvenance>,
 }
 
 /// A live agent session (one agent process / protocol session).

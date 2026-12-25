@@ -23,6 +23,7 @@ pub mod auto_retry;
 pub mod budget;
 pub mod congestion;
 pub mod frames;
+pub mod free_tier_quota;
 pub mod ledger;
 pub mod metrics;
 pub mod model_tiers;
@@ -62,6 +63,12 @@ pub use frames::{
     QuotaWindowMetadata, acp_frame_indicates_quota_exhausted, extract_multi_window_quota_from_json,
     line_indicates_quota_exhausted, parse_iso8601_utc_epoch_secs, parse_terminal_quota_banner,
     reason_mentions_five_hour_limit,
+};
+pub use free_tier_quota::{
+    DEFAULT_DAILY_FREE_BUDGET_UNITS, DEFAULT_MIN_UNITS_PER_REQUEST, DEFAULT_TRANSIENT_COOLDOWN_BASE_MS,
+    DEFAULT_TRANSIENT_COOLDOWN_MAX_MS, DEFAULT_UNITS_PER_1K_INPUT_TOKENS, DEFAULT_UNITS_PER_1K_OUTPUT_TOKENS,
+    FreeTierAvailability, FreeTierQuotaConfig, FreeTierQuotaSnapshot, FreeTierQuotaTracker, UTC_DAY_MS,
+    next_utc_midnight_ms, utc_day_index,
 };
 pub use ledger::{BudgetScope, LedgerEntry, RateCard, Reservation, ScopeSnapshot, TokenCounts, UsageLedger};
 pub use metrics::{MetricsRegistry, render_prometheus};

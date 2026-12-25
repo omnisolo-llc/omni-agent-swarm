@@ -487,6 +487,13 @@ describe("TypeScript Proto3 Wire Codec", () => {
       tool_calls_count: 4,
       tool_names: ["read_file", "ping_quote"],
       web_searches_count: 2,
+      provenance: {
+        provider_used: "cloudflare_workers_ai",
+        model_used: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        gateway_cache_hit: true,
+        gateway_cache_status: "HIT",
+        free_quota_exhausted: false,
+      },
     };
     expect(decodeTaskResult(encodeTaskResult(resWithTools))).toEqual(resWithTools);
 

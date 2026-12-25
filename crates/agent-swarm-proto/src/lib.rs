@@ -2,9 +2,10 @@
 //! lossless conversions to/from [`agent_swarm_core`] domain types.
 
 use agent_swarm_core::{
-    CapsuleTurn, FenceToken, HarnessCapabilities, HarnessKind, ImportMode, IsolationMode, LossReport, McpServerSpec,
-    McpTransportSpec, OnMissing, PayerMode, SandboxTier, SessionCapsule, SessionId, SessionPolicy, SlotId, SwarmEvent,
-    SwarmEventKind, TaskId, TaskRequest, TaskResult, TaskStatus, TurnRole, Usage, WorkspaceIsolation,
+    CapsuleTurn, ExecutionProvenance, FenceToken, HarnessCapabilities, HarnessKind, ImportMode, IsolationMode,
+    LossReport, McpServerSpec, McpTransportSpec, OnMissing, PayerMode, SandboxTier, SessionCapsule, SessionId,
+    SessionPolicy, SlotId, SwarmEvent, SwarmEventKind, TaskId, TaskRequest, TaskResult, TaskStatus, TurnRole, Usage,
+    WorkspaceIsolation,
 };
 use std::path::PathBuf;
 
@@ -520,6 +521,28 @@ pub fn task_request_from_pb(req: pb::TaskRequest) -> Result<TaskRequest, String>
     })
 }
 
+fn provenance_to_pb(p: &ExecutionProvenance) -> pb::ExecutionProvenance {
+    pb::ExecutionProvenance {
+        provider_used: p.provider_used.clone(),
+        model_used: p.model_used.clone(),
+        gateway_cache_hit: p.gateway_cache_hit,
+        gateway_cache_status: p.gateway_cache_status.clone(),
+        fallback_reason: p.fallback_reason.clone(),
+        free_quota_exhausted: p.free_quota_exhausted,
+    }
+}
+
+fn provenance_from_pb(p: pb::ExecutionProvenance) -> ExecutionProvenance {
+    ExecutionProvenance {
+        provider_used: p.provider_used,
+        model_used: p.model_used,
+        gateway_cache_hit: p.gateway_cache_hit,
+        gateway_cache_status: p.gateway_cache_status,
+        fallback_reason: p.fallback_reason,
+        free_quota_exhausted: p.free_quota_exhausted,
+    }
+}
+
 /// Convert [`TaskResult`] into Protobuf representation.
 pub fn task_result_to_pb(r: &TaskResult) -> pb::TaskResult {
     pb::TaskResult {
@@ -539,6 +562,7 @@ pub fn task_result_to_pb(r: &TaskResult) -> pb::TaskResult {
         tool_calls_count: r.tool_calls_count,
         tool_names: r.tool_names.clone(),
         web_searches_count: r.web_searches_count,
+        provenance: r.provenance.as_ref().filter(|p| !p.is_empty()).map(provenance_to_pb),
     }
 }
 
@@ -562,6 +586,7 @@ pub fn task_result_from_pb(r: pb::TaskResult) -> Result<TaskResult, String> {
         tool_calls_count: r.tool_calls_count,
         tool_names: r.tool_names,
         web_searches_count: r.web_searches_count,
+        provenance: r.provenance.map(provenance_from_pb).filter(|p| !p.is_empty()),
     })
 }
 
@@ -709,6 +734,14 @@ mod tests {
             tool_calls_count: 3,
             tool_names: vec!["docs:search".into(), "web_search".into()],
             web_searches_count: 1,
+            provenance: Some(ExecutionProvenance {
+                provider_used: Some("cloudflare_workers_ai".into()),
+                model_used: Some("@cf/meta/llama-3.3-70b-instruct-fp8-fast".into()),
+                gateway_cache_hit: true,
+                gateway_cache_status: Some("HIT".into()),
+                fallback_reason: None,
+                free_quota_exhausted: false,
+            }),
         };
         let rwire = task_result_to_pb(&res).encode_to_vec();
         let rdec = pb::TaskResult::decode(rwire.as_slice()).unwrap();

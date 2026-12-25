@@ -2398,6 +2398,19 @@ impl SwarmOrchestrator {
         auth_slot: Option<String>,
         loss_report: Option<LossReport>,
     ) -> TaskResult {
+        if let Some(ref prov) = turn.provenance {
+            let provider = prov.provider_used.as_deref().unwrap_or("unknown");
+            let cache_hit = if prov.gateway_cache_hit { "true" } else { "false" };
+            let exhausted = if prov.free_quota_exhausted { "true" } else { "false" };
+            self.metrics.inc_counter(
+                "agent_swarm_gateway_requests_total",
+                &[("provider", provider), ("cache_hit", cache_hit), ("free_quota_exhausted", exhausted)],
+                1,
+            );
+            if prov.fallback_reason.is_some() {
+                self.metrics.inc_counter("agent_swarm_gateway_fallbacks_total", &[("provider", provider)], 1);
+            }
+        }
         TaskResult {
             task_id: req.task_id.clone(),
             session_id: session_id.clone(),
@@ -2415,6 +2428,7 @@ impl SwarmOrchestrator {
             tool_calls_count: turn.tool_calls_count,
             tool_names: turn.tool_names,
             web_searches_count: turn.web_searches_count,
+            provenance: turn.provenance,
         }
     }
 

@@ -67,7 +67,7 @@ pub enum HarnessEntry {
         program: Option<String>,
     },
     /// Direct OpenAI-compatible HTTP API (`/v1/responses` & `/v1/chat/completions`).
-    DirectApi(DirectApiConfig),
+    DirectApi(Box<DirectApiConfig>),
 }
 
 /// Pool strategy selector.
@@ -500,7 +500,7 @@ pub fn register_cli_driver(reg: &mut HarnessRegistry, entry: &HarnessEntry) -> R
             reg.register(Arc::new(driver));
         }
         HarnessEntry::DirectApi(cfg) => {
-            reg.register(Arc::new(DirectApiDriver::new(cfg.clone())));
+            reg.register(Arc::new(DirectApiDriver::new((**cfg).clone())));
         }
         HarnessEntry::Mock { .. } | HarnessEntry::Custom(_) => {
             return Err(SwarmError::InvalidRequest("mock/custom entries are not CLI drivers".into()));
@@ -712,5 +712,30 @@ mod tests {
         let res2 = orch2.run(req2).await.expect("echo task succeeds with opt-out");
         assert!(!res2.output.contains("[agent-swarm runtime permissions]"), "unexpected preamble:\n{}", res2.output);
         orch2.shutdown(std::time::Duration::from_secs(1)).await;
+    }
+
+    #[test]
+    fn parses_shipped_cloudflare_ai_gateway_example_config() {
+        let raw = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../deploy/config.cloudflare-ai-gateway.example.json"),
+        )
+        .expect("deploy/config.cloudflare-ai-gateway.example.json exists");
+        let cfg: DaemonConfig = serde_json::from_str(&raw).expect("valid cloudflare_ai_gateway DaemonConfig JSON");
+        assert_eq!(cfg.harnesses.len(), 1);
+        match &cfg.harnesses[0] {
+            HarnessEntry::DirectApi(d) => {
+                let gw = d.cloudflare_ai_gateway.as_ref().expect("cloudflare_ai_gateway configured");
+                assert!(gw.enabled);
+                assert!(gw.free_tier_first);
+                assert_eq!(gw.daily_free_neurons_budget, Some(10_000));
+                assert_eq!(gw.cache_ttl_secs, Some(300));
+                assert_eq!(gw.free_tier_models, vec!["@cf/meta/llama-3.3-70b-instruct-fp8-fast"]);
+            }
+            other => panic!("unexpected harness entry: {other:?}"),
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let reg = cfg.registry(dir.path()).expect("registry builds with cloudflare_ai_gateway");
+        assert!(reg.kinds().iter().any(|k| k.as_wire() == "direct_api"));
     }
 }

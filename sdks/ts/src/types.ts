@@ -162,6 +162,15 @@ export interface TaskRequest {
   mcp_servers?: McpServerSpec[];
 }
 
+export interface ExecutionProvenance {
+  provider_used?: string | null;
+  model_used?: string | null;
+  gateway_cache_hit?: boolean;
+  gateway_cache_status?: string | null;
+  fallback_reason?: string | null;
+  free_quota_exhausted?: boolean;
+}
+
 export interface TaskResult {
   task_id: string;
   session_id: string;
@@ -179,6 +188,7 @@ export interface TaskResult {
   tool_calls_count?: number;
   tool_names?: string[];
   web_searches_count?: number;
+  provenance?: ExecutionProvenance | null;
 }
 
 export interface ErrorBody {

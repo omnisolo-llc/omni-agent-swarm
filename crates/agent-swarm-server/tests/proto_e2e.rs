@@ -101,6 +101,7 @@ fn canonical_task_result() -> pb::TaskResult {
         tool_calls_count: 0,
         tool_names: Vec::new(),
         web_searches_count: 0,
+        provenance: None,
     }
 }
 
