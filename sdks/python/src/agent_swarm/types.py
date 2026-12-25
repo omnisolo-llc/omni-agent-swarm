@@ -258,10 +258,20 @@ class _TaskResultBase(TypedDict):
     last_event_seq: int
 
 
+class ExecutionProvenance(TypedDict, total=False):
+    provider_used: Optional[str]
+    model_used: Optional[str]
+    gateway_cache_hit: bool
+    gateway_cache_status: Optional[str]
+    fallback_reason: Optional[str]
+    free_quota_exhausted: bool
+
+
 class TaskResult(_TaskResultBase, total=False):
     tool_calls_count: int
     tool_names: List[str]
     web_searches_count: int
+    provenance: Optional[ExecutionProvenance]
 
 
 class ErrorBody(TypedDict):

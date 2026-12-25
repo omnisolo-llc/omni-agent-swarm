@@ -397,6 +397,7 @@ mod tests {
                         tool_calls_count: 0,
                         tool_names: Vec::new(),
                         web_searches_count: 0,
+                        provenance: None,
                     };
                     let snap = pb::TaskStatusResponse {
                         task_id: req.task_id,

@@ -566,3 +566,30 @@ def test_tool_call_and_permission_optional_fields_round_trip() -> None:
         "tool_call_id": "tc_42",
     }
     assert decode_swarm_event(encode_swarm_event(perm)) == perm
+
+
+def test_task_result_provenance_round_trip() -> None:
+    res = {
+        "task_id": "tsk_prov",
+        "session_id": "ses_prov",
+        "slot_id": "slot_0",
+        "harness": "direct_api",
+        "tier": "local_process",
+        "status": "completed",
+        "output": "ok",
+        "error": None,
+        "fence": 1,
+        "usage": {"input_tokens": 10, "output_tokens": 5, "cached_input_tokens": 0, "cost_micro_usd": 0},
+        "auth_slot": None,
+        "loss_report": None,
+        "last_event_seq": 3,
+        "provenance": {
+            "provider_used": "cloudflare_workers_ai",
+            "model_used": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+            "gateway_cache_hit": True,
+            "gateway_cache_status": "HIT",
+            "fallback_reason": "none",
+            "free_quota_exhausted": False,
+        },
+    }
+    assert decode_task_result(encode_task_result(res)) == res

@@ -336,6 +336,15 @@ message McpServerSpec {
   }
 }
 
+message ExecutionProvenance {
+  optional string provider_used = 1;
+  optional string model_used = 2;
+  bool gateway_cache_hit = 3;
+  optional string gateway_cache_status = 4;
+  optional string fallback_reason = 5;
+  bool free_quota_exhausted = 6;
+}
+
 message TaskResult {
   string task_id = 1;
   // Reuse with SessionPolicy.reuse_session.
@@ -357,6 +366,7 @@ message TaskResult {
   uint32 tool_calls_count = 14;
   repeated string tool_names = 15;
   uint32 web_searches_count = 16;
+  ExecutionProvenance provenance = 17;
 }
 
 message ApiError {

@@ -871,6 +871,7 @@ impl LiveSession for CodexSession {
             tool_calls_count: turn.tool_calls_count,
             tool_names: turn.tool_names,
             web_searches_count: turn.web_searches_count,
+            provenance: None,
         })
     }
 

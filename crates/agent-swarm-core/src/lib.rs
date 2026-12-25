@@ -86,7 +86,7 @@ pub use sandbox::{
     IsolationMode, NetworkMode, ReadOnlyMount, ResourceLimits, SandboxHandle, SandboxSpec, SandboxTier,
     WorkspaceIsolation,
 };
-pub use task::{MAX_FALLBACK_HARNESSES, PayerMode, TaskRequest, TaskResult, TaskStatus, Usage};
+pub use task::{ExecutionProvenance, MAX_FALLBACK_HARNESSES, PayerMode, TaskRequest, TaskResult, TaskStatus, Usage};
 pub use time::now_ms;
 pub use trajectory::{
     DEFAULT_MAX_ENTRIES, DEFAULT_MAX_ENTRY_BYTES, DEFAULT_MAX_TEXT_BYTES, PermissionOutcome, TRAJECTORY_SCHEMA_VERSION,

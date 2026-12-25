@@ -952,6 +952,7 @@ mod tests {
             tool_calls_count: 2,
             tool_names: vec!["quote_lookup".into()],
             web_searches_count: 0,
+            provenance: None,
         };
         // Log entry ("event_buffer_gap: ...") and synthesized Message both share max_total_text_bytes (12 + 12).
         let opts = TrajectoryProjectionOptions { max_entries: 100, max_entry_bytes: 12, max_total_text_bytes: 24 };

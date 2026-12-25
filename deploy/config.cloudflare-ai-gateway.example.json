@@ -1,0 +1,39 @@
+{
+  "harnesses": [
+    {
+      "type": "direct_api",
+      "default_model": "gpt-4o-mini",
+      "wire_api": "auto",
+      "cloudflare_ai_gateway": {
+        "enabled": true,
+        "endpoint_mode": "workers_ai",
+        "free_tier_models": [
+          "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+        ],
+        "free_tier_first": true,
+        "proxy_own_provider_through_gateway": false,
+        "own_provider_slug": "openai",
+        "daily_free_neurons_budget": 8500,
+        "cache_ttl_secs": 300,
+        "collect_log": true
+      }
+    }
+  ],
+  "auth_slots": [
+    {
+      "id": "direct-primary",
+      "provider": "direct_api",
+      "account": "primary",
+      "payer": "managed_api",
+      "env_from": {
+        "OPENAI_API_KEY": "OPENAI_API_KEY",
+        "CLOUDFLARE_API_TOKEN": "CLOUDFLARE_API_TOKEN",
+        "CLOUDFLARE_AI_GATEWAY_TOKEN": "CLOUDFLARE_AI_GATEWAY_TOKEN"
+      },
+      "env": {
+        "CLOUDFLARE_ACCOUNT_ID": "replace-with-account-id",
+        "CLOUDFLARE_AI_GATEWAY_ID": "replace-with-gateway-id"
+      }
+    }
+  ]
+}

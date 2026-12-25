@@ -10,6 +10,7 @@ import type {
   BudgetScope,
   CapsuleTurn,
   ErrorBody,
+  ExecutionProvenance,
   HarnessCapabilities,
   HarnessKind,
   ImportMode,
@@ -968,6 +969,33 @@ export function decodeTaskRequest(buf: Uint8Array): TaskRequest {
   return out as unknown as TaskRequest;
 }
 
+function encodeProvenance(p: ExecutionProvenance): Uint8Array {
+  const w = new Writer();
+  if (p.provider_used != null) w.stringField(1, p.provider_used, true);
+  if (p.model_used != null) w.stringField(2, p.model_used, true);
+  if (p.gateway_cache_hit) w.boolField(3, true);
+  if (p.gateway_cache_status != null) w.stringField(4, p.gateway_cache_status, true);
+  if (p.fallback_reason != null) w.stringField(5, p.fallback_reason, true);
+  if (p.free_quota_exhausted) w.boolField(6, true);
+  return w.finish();
+}
+
+function decodeProvenance(buf: Uint8Array): ExecutionProvenance {
+  const out: ExecutionProvenance = {
+    gateway_cache_hit: false,
+    free_quota_exhausted: false,
+  };
+  for (const f of iterFields(buf)) {
+    if (f.fieldNo === 1) out.provider_used = decodeStr(f);
+    else if (f.fieldNo === 2) out.model_used = decodeStr(f);
+    else if (f.fieldNo === 3) out.gateway_cache_hit = expectVarint(f) !== 0n;
+    else if (f.fieldNo === 4) out.gateway_cache_status = decodeStr(f);
+    else if (f.fieldNo === 5) out.fallback_reason = decodeStr(f);
+    else if (f.fieldNo === 6) out.free_quota_exhausted = expectVarint(f) !== 0n;
+  }
+  return out;
+}
+
 export function encodeTaskResult(res: TaskResult): Uint8Array {
   const w = new Writer();
   w.stringField(1, res.task_id);
@@ -988,6 +1016,7 @@ export function encodeTaskResult(res: TaskResult): Uint8Array {
     for (const name of res.tool_names) w.stringField(15, name, true);
   }
   if (res.web_searches_count) w.uintField(16, res.web_searches_count);
+  if (res.provenance != null) w.bytesField(17, encodeProvenance(res.provenance), true);
   return w.finish();
 }
 
@@ -1025,6 +1054,7 @@ export function decodeTaskResult(buf: Uint8Array): TaskResult {
     else if (f.fieldNo === 14) out.tool_calls_count = asSafeNumber(expectVarint(f));
     else if (f.fieldNo === 15) toolNames.push(decodeStr(f));
     else if (f.fieldNo === 16) out.web_searches_count = asSafeNumber(expectVarint(f));
+    else if (f.fieldNo === 17) out.provenance = decodeProvenance(expectBytes(f));
   }
   if (toolNames.length > 0) out.tool_names = toolNames;
   return out;

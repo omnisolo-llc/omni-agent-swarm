@@ -2398,6 +2398,24 @@ impl SwarmOrchestrator {
         auth_slot: Option<String>,
         loss_report: Option<LossReport>,
     ) -> TaskResult {
+        if let Some(ref prov) = turn.provenance {
+            let provider = match prov.provider_used.as_deref() {
+                Some("cloudflare_workers_ai") => "cloudflare_workers_ai",
+                Some("direct_api") => "direct_api",
+                Some(p) if p.starts_with("cloudflare_ai_gateway:") => "cloudflare_ai_gateway",
+                _ => "other",
+            };
+            let cache_hit = if prov.gateway_cache_hit { "true" } else { "false" };
+            let exhausted = if prov.free_quota_exhausted { "true" } else { "false" };
+            self.metrics.inc_counter(
+                "agent_swarm_gateway_requests_total",
+                &[("provider", provider), ("cache_hit", cache_hit), ("free_quota_exhausted", exhausted)],
+                1,
+            );
+            if prov.fallback_reason.is_some() {
+                self.metrics.inc_counter("agent_swarm_gateway_fallbacks_total", &[("provider", provider)], 1);
+            }
+        }
         TaskResult {
             task_id: req.task_id.clone(),
             session_id: session_id.clone(),
@@ -2415,6 +2433,7 @@ impl SwarmOrchestrator {
             tool_calls_count: turn.tool_calls_count,
             tool_names: turn.tool_names,
             web_searches_count: turn.web_searches_count,
+            provenance: turn.provenance,
         }
     }
 
@@ -3381,7 +3400,9 @@ impl SwarmOrchestrator {
             }
             for (k, v) in &lease.config_env {
                 ctx.env.insert(k.clone(), v.clone());
-                if !req.env.contains_key(k) {
+                if !req.env.contains_key(k)
+                    || (is_direct_api && agent_swarm_harnesses::direct_api::is_url_override_env_key(k))
+                {
                     ctx.non_secret_env_keys.insert(k.clone());
                 }
             }

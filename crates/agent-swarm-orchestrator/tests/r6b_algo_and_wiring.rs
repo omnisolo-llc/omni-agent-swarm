@@ -177,6 +177,7 @@ async fn adaptive_limiter_exposes_metrics_and_handles_burst_offload_over_loopbac
                     tool_calls_count: 0,
                     tool_names: Vec::new(),
                     web_searches_count: 0,
+                    provenance: None,
                 };
                 let snap = pb::TaskStatusResponse {
                     task_id: req.task_id,

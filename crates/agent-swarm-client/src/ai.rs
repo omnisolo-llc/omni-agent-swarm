@@ -6,7 +6,9 @@
 //! `direct_api` transparently.
 
 use crate::{AgentSwarmClient, SwarmClientError};
-use agent_swarm_core::{HarnessKind, PayerMode, SessionId, SessionPolicy, TaskId, TaskRequest, Usage};
+use agent_swarm_core::{
+    ExecutionProvenance, HarnessKind, PayerMode, SessionId, SessionPolicy, TaskId, TaskRequest, Usage,
+};
 use agent_swarm_proto::{pb, rpc_paths, task_request_to_pb};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -229,6 +231,8 @@ pub struct AiCallResponse {
     pub usage: Usage,
     /// Wall-clock duration observed by the client (ms).
     pub duration_ms: u64,
+    /// Optional routing / gateway provenance (provider used, cache hit, fallback reason).
+    pub provenance: Option<ExecutionProvenance>,
 }
 
 impl AgentSwarmClient {
@@ -266,6 +270,7 @@ impl AgentSwarmClient {
             session_id: result.session_id,
             usage: result.usage,
             duration_ms,
+            provenance: result.provenance,
         })
     }
 }

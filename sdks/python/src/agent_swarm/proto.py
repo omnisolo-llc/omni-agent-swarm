@@ -807,6 +807,44 @@ def decode_task_request(buf: bytes) -> Dict[str, Any]:
     return out
 
 
+def _encode_provenance(prov: Mapping[str, Any]) -> bytes:
+    out = bytearray()
+    if prov.get("provider_used") is not None:
+        _emit_string_field(out, 1, str(prov["provider_used"]), force=True)
+    if prov.get("model_used") is not None:
+        _emit_string_field(out, 2, str(prov["model_used"]), force=True)
+    if prov.get("gateway_cache_hit"):
+        _emit_bool_field(out, 3, True)
+    if prov.get("gateway_cache_status") is not None:
+        _emit_string_field(out, 4, str(prov["gateway_cache_status"]), force=True)
+    if prov.get("fallback_reason") is not None:
+        _emit_string_field(out, 5, str(prov["fallback_reason"]), force=True)
+    if prov.get("free_quota_exhausted"):
+        _emit_bool_field(out, 6, True)
+    return bytes(out)
+
+
+def _decode_provenance(buf: bytes) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "gateway_cache_hit": False,
+        "free_quota_exhausted": False,
+    }
+    for fn, wt, val in _iter_fields(buf):
+        if fn == 1:
+            out["provider_used"] = _decode_str(wt, val)
+        elif fn == 2:
+            out["model_used"] = _decode_str(wt, val)
+        elif fn == 3:
+            out["gateway_cache_hit"] = bool(_expect_varint(wt, val))
+        elif fn == 4:
+            out["gateway_cache_status"] = _decode_str(wt, val)
+        elif fn == 5:
+            out["fallback_reason"] = _decode_str(wt, val)
+        elif fn == 6:
+            out["free_quota_exhausted"] = bool(_expect_varint(wt, val))
+    return out
+
+
 def encode_task_result(res: Mapping[str, Any]) -> bytes:
     out = bytearray()
     _emit_string_field(out, 1, str(res.get("task_id", "")))
@@ -835,6 +873,8 @@ def encode_task_result(res: Mapping[str, Any]) -> bytes:
         _emit_string_field(out, 15, str(name), force=True)
     if res.get("web_searches_count"):
         _emit_varint_field(out, 16, int(res["web_searches_count"]))
+    if res.get("provenance") is not None:
+        _emit_bytes_field(out, 17, _encode_provenance(res["provenance"]), force=True)
     return bytes(out)
 
 
@@ -888,6 +928,8 @@ def decode_task_result(buf: bytes) -> Dict[str, Any]:
             tool_names.append(_decode_str(wt, val))
         elif fn == 16:
             out["web_searches_count"] = _expect_varint(wt, val)
+        elif fn == 17:
+            out["provenance"] = _decode_provenance(_expect_bytes(wt, val))
     if tool_names:
         out["tool_names"] = tool_names
     return out

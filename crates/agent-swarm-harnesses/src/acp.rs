@@ -1387,6 +1387,7 @@ impl LiveSession for AcpSession {
                     tool_calls_count: finished.tool_calls_count,
                     tool_names: finished.tool_names,
                     web_searches_count: finished.web_searches_count,
+                    provenance: None,
                 })
             }
             TurnEnd::Reply(Ok(Err(err))) => {

@@ -295,6 +295,43 @@ impl Usage {
     }
 }
 
+/// Structured routing and gateway provenance for a completed turn or task.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ExecutionProvenance {
+    /// Upstream provider or gateway route that fulfilled the call
+    /// (e.g. `"cloudflare_workers_ai"`, `"cloudflare_ai_gateway:openai"`, `"direct_api"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_used: Option<String>,
+    /// Effective model identifier used by the fulfilling provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_used: Option<String>,
+    /// `true` when an AI gateway served the response from cache (`cf-aig-cache-status: HIT`).
+    #[serde(default)]
+    pub gateway_cache_hit: bool,
+    /// Raw gateway cache status header value when observed (e.g. `"HIT"`, `"MISS"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_cache_status: Option<String>,
+    /// Redacted reason a free-tier or gateway route fell back to own tokens, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    /// `true` when the free-tier daily quota is exhausted (observed or local budget cap).
+    #[serde(default)]
+    pub free_quota_exhausted: bool,
+}
+
+impl ExecutionProvenance {
+    /// `true` when all provenance fields are unset / default.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.provider_used.is_none()
+            && self.model_used.is_none()
+            && !self.gateway_cache_hit
+            && self.gateway_cache_status.is_none()
+            && self.fallback_reason.is_none()
+            && !self.free_quota_exhausted
+    }
+}
+
 /// Outcome of a task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskResult {
@@ -333,6 +370,9 @@ pub struct TaskResult {
     /// Number of web-search tool calls observed during execution.
     #[serde(default)]
     pub web_searches_count: u32,
+    /// Optional routing / gateway provenance (provider used, cache hit, fallback reason).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ExecutionProvenance>,
 }
 
 #[cfg(test)]
