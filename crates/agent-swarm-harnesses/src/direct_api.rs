@@ -466,15 +466,15 @@ impl DirectApiSession {
             allow_override,
             &redactor,
         )
-        .map_err(&scrub)?;
+        .map_err(scrub)?;
 
         let responses_allow_loopback = !responses_from_ctx || cfg.allow_private_endpoints;
         let chat_allow_loopback = !chat_from_ctx || cfg.allow_private_endpoints;
         let responses_url =
             validate_upstream_url(&responses_raw, cfg.allow_private_endpoints, responses_allow_loopback)
-                .map_err(&scrub)?;
+                .map_err(scrub)?;
         let chat_url =
-            validate_upstream_url(&chat_raw, cfg.allow_private_endpoints, chat_allow_loopback).map_err(&scrub)?;
+            validate_upstream_url(&chat_raw, cfg.allow_private_endpoints, chat_allow_loopback).map_err(scrub)?;
 
         let api_key = api_key_raw.map(|raw| sanitize_single_line(&raw, "api_key")).transpose()?;
         if let Some(key) = &api_key
