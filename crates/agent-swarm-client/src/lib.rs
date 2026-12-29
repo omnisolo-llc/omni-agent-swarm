@@ -352,6 +352,52 @@ fn validate_rpc_path(rpc_path: &str) -> Result<(), SwarmClientError> {
     Ok(())
 }
 
+fn map_hyper_client_error(err: hyper_util::client::legacy::Error) -> SwarmClientError {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+    while let Some(source) = current {
+        if let Some(client_err) = source.downcast_ref::<SwarmClientError>() {
+            return match client_err {
+                SwarmClientError::InvalidEndpoint(msg) => SwarmClientError::InvalidEndpoint(msg.clone()),
+                SwarmClientError::Timeout(d) => SwarmClientError::Timeout(*d),
+                SwarmClientError::Transport(msg) => SwarmClientError::Transport(msg.clone()),
+                SwarmClientError::Decode(msg) => SwarmClientError::Decode(msg.clone()),
+                SwarmClientError::HttpStatus { status, code, message } => {
+                    SwarmClientError::HttpStatus { status: *status, code: code.clone(), message: message.clone() }
+                }
+            };
+        }
+        current = source.source();
+    }
+    SwarmClientError::Transport(err.to_string())
+}
+
+fn is_stale_pooled_connection_error(err: &hyper_util::client::legacy::Error) -> bool {
+    if err.is_connect() {
+        return false;
+    }
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(source) = current {
+        if let Some(hyper_err) = source.downcast_ref::<hyper::Error>()
+            && (hyper_err.is_incomplete_message() || hyper_err.is_closed() || hyper_err.is_canceled())
+        {
+            return true;
+        }
+        current = source.source();
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("connection closed before message completed")
+        || msg.contains("broken pipe")
+        || msg.contains("connection reset")
+        || msg.contains("canceled")
+}
+
+fn is_idempotent_rpc_path(rpc_path: &str) -> bool {
+    matches!(
+        rpc_path,
+        rpc_paths::GET_TASK | rpc_paths::GET_POOL_STATUS | rpc_paths::GET_QUOTA_STATUS | rpc_paths::EXPORT_CAPSULE
+    )
+}
+
 impl AgentSwarmClient {
     /// Validate `config` and construct a ready-to-use client.
     pub fn new(config: SwarmClientConfig) -> Result<Self, SwarmClientError> {
@@ -416,14 +462,26 @@ impl AgentSwarmClient {
 
     async fn send_pinned(
         &self,
-        req: Request<Full<Bytes>>,
+        build_req: impl Fn() -> Result<Request<Full<Bytes>>, SwarmClientError>,
         timeout: Duration,
+        retry_stale_connection: bool,
     ) -> Result<(hyper::StatusCode, hyper::HeaderMap, Bytes), SwarmClientError> {
         let deadline = tokio::time::Instant::now().checked_add(timeout).ok_or_else(|| {
             SwarmClientError::InvalidEndpoint("request timeout exceeds maximum representable deadline".into())
         })?;
         tokio::time::timeout_at(deadline, async {
-            let resp = self.http_client.request(req).await.map_err(|e| SwarmClientError::Transport(e.to_string()))?;
+            let mut attempt = 0u8;
+            let resp = loop {
+                let req = build_req()?;
+                match self.http_client.request(req).await {
+                    Ok(resp) => break resp,
+                    Err(err) if retry_stale_connection && attempt == 0 && is_stale_pooled_connection_error(&err) => {
+                        attempt += 1;
+                        continue;
+                    }
+                    Err(err) => return Err(map_hyper_client_error(err)),
+                }
+            };
             let status = resp.status();
             let headers = resp.headers().clone();
             let limited = Limited::new(resp.into_body(), MAX_RESPONSE_BYTES);
@@ -440,15 +498,21 @@ impl AgentSwarmClient {
     /// Probe `GET /healthz`.
     pub async fn healthz(&self) -> Result<HealthzResponse, SwarmClientError> {
         let uri = self.build_full_uri("/healthz")?;
-        let req = Request::builder()
-            .method(Method::GET)
-            .uri(uri)
-            .header(HOST, &self.host_header)
-            .header(ACCEPT, "application/json")
-            .body(Full::new(Bytes::new()))
-            .map_err(|e| SwarmClientError::InvalidEndpoint(e.to_string()))?;
-
-        let (status, _headers, body) = self.send_pinned(req, self.request_timeout).await?;
+        let (status, _headers, body) = self
+            .send_pinned(
+                || {
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(uri.clone())
+                        .header(HOST, &self.host_header)
+                        .header(ACCEPT, "application/json")
+                        .body(Full::new(Bytes::new()))
+                        .map_err(|e| SwarmClientError::InvalidEndpoint(e.to_string()))
+                },
+                self.request_timeout,
+                true,
+            )
+            .await?;
         if !status.is_success() {
             return Err(SwarmClientError::HttpStatus {
                 status: status.as_u16(),
@@ -475,20 +539,27 @@ impl AgentSwarmClient {
     {
         validate_rpc_path(rpc_path)?;
         let uri = self.build_full_uri(rpc_path)?;
-        let mut builder = Request::builder()
-            .method(Method::POST)
-            .uri(uri)
-            .header(HOST, &self.host_header)
-            .header(CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
-            .header(ACCEPT, PROTOBUF_CONTENT_TYPE);
-        if let Some(ref token) = self.bearer_token {
-            builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
-        }
-        let req = builder
-            .body(Full::new(Bytes::from(request.encode_to_vec())))
-            .map_err(|e| SwarmClientError::InvalidEndpoint(e.to_string()))?;
-
-        let (status, headers, raw) = self.send_pinned(req, timeout).await?;
+        let body_bytes = Bytes::from(request.encode_to_vec());
+        let (status, headers, raw) = self
+            .send_pinned(
+                || {
+                    let mut builder = Request::builder()
+                        .method(Method::POST)
+                        .uri(uri.clone())
+                        .header(HOST, &self.host_header)
+                        .header(CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
+                        .header(ACCEPT, PROTOBUF_CONTENT_TYPE);
+                    if let Some(ref token) = self.bearer_token {
+                        builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+                    }
+                    builder
+                        .body(Full::new(body_bytes.clone()))
+                        .map_err(|e| SwarmClientError::InvalidEndpoint(e.to_string()))
+                },
+                timeout,
+                is_idempotent_rpc_path(rpc_path),
+            )
+            .await?;
         let is_pb = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|ct| {
             ct.to_ascii_lowercase().starts_with(PROTOBUF_CONTENT_TYPE)
                 || ct.to_ascii_lowercase().starts_with("application/protobuf")
@@ -1024,6 +1095,125 @@ mod tests {
             accepted.load(Ordering::SeqCst),
             1,
             "sequential requests across AgentSwarmClient and its clones must reuse a single pooled TCP connection"
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn client_recovers_transparently_when_server_drops_idle_keepalive_socket() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let accepted_srv = Arc::clone(&accepted);
+        let server_task = tokio::spawn(async move {
+            for idx in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = br#"{"status":"ok","version":"0.3.0"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.flush().await;
+                if idx == 0 {
+                    // Wait for the client to reuse this pooled keep-alive socket for request #2,
+                    // then abruptly drop without responding (simulating a mid-flight keep-alive timeout).
+                    let _ = stream.read(&mut buf).await;
+                    drop(stream);
+                } else {
+                    let _ = stream.read(&mut buf).await;
+                }
+            }
+        });
+
+        let client = AgentSwarmClient::new(SwarmClientConfig::new(format!("http://{addr}"))).unwrap();
+        assert_eq!(client.healthz().await.unwrap().status, "ok");
+        // Second healthz reuses conn #1, hits mid-flight EOF, and must transparently retry on conn #2.
+        assert_eq!(client.healthz().await.unwrap().status, "ok");
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn connect_time_ssrf_rejection_preserves_invalid_endpoint_error_variant() {
+        let connector = PinnedSsrfConnector {
+            host: Arc::from("168.63.129.16"),
+            port: 80,
+            host_header: Arc::from("168.63.129.16"),
+            allow_public_hosts: true,
+        };
+        let http_client: HyperClient<PinnedSsrfConnector, Full<Bytes>> =
+            HyperClient::builder(TokioExecutor::new()).build(connector);
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("http://168.63.129.16/healthz")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let err = http_client.request(req).await.unwrap_err();
+        let mapped = map_hyper_client_error(err);
+        assert!(
+            matches!(mapped, SwarmClientError::InvalidEndpoint(_)),
+            "connect-time SSRF guard error must preserve InvalidEndpoint variant, got: {mapped:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_idempotent_rpc_does_not_retry_on_dropped_idle_socket() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let accepted_srv = Arc::clone(&accepted);
+        let server_task = tokio::spawn(async move {
+            for idx in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = br#"{"status":"ok","version":"0.3.0"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.flush().await;
+                if idx == 0 {
+                    // Wait for the client to reuse conn #1 for SUBMIT_TASK, then drop without replying.
+                    let _ = stream.read(&mut buf).await;
+                    drop(stream);
+                }
+            }
+        });
+
+        let client = AgentSwarmClient::new(SwarmClientConfig::new(format!("http://{addr}"))).unwrap();
+        assert_eq!(client.healthz().await.unwrap().status, "ok");
+
+        // Non-idempotent SUBMIT_TASK reuses conn #1, hits EOF, and must NOT retry on a second connection.
+        let req = pb::SubmitTaskRequest::default();
+        let err = client.call_rpc::<_, pb::SubmitTaskResponse>(rpc_paths::SUBMIT_TASK, &req).await.unwrap_err();
+        assert!(matches!(err, SwarmClientError::Transport(_)), "expected Transport error, got: {err:?}");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "non-idempotent RPC must not open a second retry connection after stale socket failure"
         );
 
         server_task.abort();
