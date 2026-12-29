@@ -47,7 +47,7 @@ __all__ = ["AsyncSwarmClient", "DEFAULT_TIMEOUT"]
 #: streams disable the read timeout instead.
 DEFAULT_TIMEOUT = 30.0
 
-_USER_AGENT = "agent-swarm-py/0.3.0"
+_USER_AGENT = "agent-swarm-py/0.6.0"
 _MAX_BODY_BYTES = 16 * 1024 * 1024
 
 
@@ -452,6 +452,138 @@ class AsyncSwarmClient:
     async def health(self) -> Health:
         """Liveness probe (``/healthz``, unauthenticated)."""
         return await self._request("GET", "/healthz", accept_override="application/json", include_auth=False)
+
+    async def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: Optional[Mapping[str, Any]] = None,
+        params: Optional[Mapping[str, Any]] = None,
+    ) -> Any:
+        headers = dict(self._headers)
+        headers["accept"] = "application/json"
+        kwargs: Dict[str, Any] = {"headers": headers}
+        if body is not None:
+            kwargs["json"] = dict(body)
+        if params:
+            kwargs["params"] = params
+        async with self._http.stream(method, path, **kwargs) as resp:
+            raw = await self._read_bounded(resp)
+            return self._decode_bytes(resp, raw)
+
+    # -- trajectory, tiering, workflow, HITL, checkpoints, memory, federation --
+
+    async def get_task_trajectory(self, task_id: str) -> Dict[str, Any]:
+        """Fetch projected trajectory document for ``task_id``."""
+        return await self._request_json("GET", f"/v1/tasks/{_seg(task_id)}/trajectory")
+
+    async def model_tiers(self) -> Dict[str, Any]:
+        """Fetch model tiers (``L1``..``L4``) and plan utilization."""
+        return await self._request_json("GET", "/v1/models/tiers")
+
+    async def select_model(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Select a model for a tier or workflow role."""
+        return await self._request_json("POST", "/v1/models/select", body=request)
+
+    async def plan_workflow(self, executor_count: int = 1) -> Dict[str, Any]:
+        """Plan an Orchestrator Mode multi-stage pipeline."""
+        return await self._request_json("POST", "/v1/models/plan-workflow", body={"executor_count": executor_count})
+
+    async def create_run(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Create a durable multi-agent run."""
+        return await self._request_json("POST", "/v1/workflow/runs", body=request)
+
+    async def submit_dag(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Validate and enqueue a workflow task DAG."""
+        return await self._request_json("POST", "/v1/workflow/dags", body=request)
+
+    async def claim_task(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Claim the highest-priority ready workflow task."""
+        return await self._request_json("POST", "/v1/workflow/tasks/claim", body=request)
+
+    async def update_workflow_task(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Complete, fail, or abandon a leased workflow task."""
+        return await self._request_json("POST", "/v1/workflow/tasks/update", body=request)
+
+    async def abandon_dispatch(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Abandon an active dispatch (advancing fence token into ``stop_unknown``)."""
+        return await self._request_json("POST", "/v1/dispatches/abandon", body=request)
+
+    async def release_slot(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Archive trajectory and release a dispatch slot."""
+        return await self._request_json("POST", "/v1/dispatches/release", body=request)
+
+    async def post_message(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Post a message to the teammate mesh board."""
+        return await self._request_json("POST", "/v1/workflow/board/messages", body=request)
+
+    async def read_board(self, topic: str, *, limit: int = 50) -> Dict[str, Any]:
+        """Read recent messages from the teammate mesh board."""
+        return await self._request_json("POST", "/v1/workflow/board/read", body={"topic": topic, "limit": limit})
+
+    async def start_deliberation(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Start a bounded multi-agent plan deliberation session."""
+        return await self._request_json("POST", "/v1/workflow/deliberations/start", body=request)
+
+    async def propose_deliberation(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Submit a DAG proposal to a deliberation session."""
+        return await self._request_json("POST", "/v1/workflow/deliberations/propose", body=request)
+
+    async def critique_deliberation(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Submit a critic verdict on a deliberation session."""
+        return await self._request_json("POST", "/v1/workflow/deliberations/critique", body=request)
+
+    async def execute_deliberation(self, deliberation_id: str) -> Dict[str, Any]:
+        """Materialize an approved deliberation's DAG into the workflow queue."""
+        return await self._request_json(
+            "POST", "/v1/workflow/deliberations/execute", body={"deliberation_id": deliberation_id}
+        )
+
+    async def create_decision_gate(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Create a durable human decision gate / question."""
+        return await self._request_json("POST", "/v1/hitl/decision-gates", body=request)
+
+    async def list_pending_permissions(self, *, session_id: Optional[str] = None) -> Dict[str, Any]:
+        """List pending async HITL permission requests."""
+        params = {"session_id": session_id} if session_id else None
+        return await self._request_json("GET", "/v1/hitl/permissions", params=params)
+
+    async def resolve_permission(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Resolve a pending permission request (human UI approves; coordinator may only deny with reason)."""
+        return await self._request_json("POST", "/v1/hitl/permissions/resolve", body=request)
+
+    async def steer_session(self, session_id: str, content: str) -> Dict[str, Any]:
+        """Queue a mid-turn steering message for ``session_id``."""
+        return await self._request_json("POST", f"/v1/sessions/{_seg(session_id)}/steer", body={"content": content})
+
+    async def queue_follow_up(self, session_id: str, content: str) -> Dict[str, Any]:
+        """Queue a follow-up message delivered when ``session_id`` becomes idle."""
+        return await self._request_json("POST", f"/v1/sessions/{_seg(session_id)}/follow-up", body={"content": content})
+
+    async def answer_question(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Answer an open human question / decision gate."""
+        return await self._request_json("POST", "/v1/hitl/questions/answer", body=request)
+
+    async def fork_session(self, session_id: str, request: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+        """Fork a session checkpoint into a child session."""
+        return await self._request_json("POST", f"/v1/sessions/{_seg(session_id)}/fork", body=request or {})
+
+    async def rewind_session(self, session_id: str, request: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+        """Rewind a session checkpoint."""
+        return await self._request_json("POST", f"/v1/sessions/{_seg(session_id)}/rewind", body=request or {})
+
+    async def query_memory(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Query durable bi-temporal memory."""
+        return await self._request_json("POST", "/v1/memory/query", body=request)
+
+    async def propose_memory(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Propose a secret-scanned durable memory entry."""
+        return await self._request_json("POST", "/v1/memory/propose", body=request)
+
+    async def list_federated_dispatches(self) -> Dict[str, Any]:
+        """List durable federated dispatches."""
+        return await self._request_json("GET", "/v1/federation/dispatches")
 
     async def metrics(self) -> str:
         """Raw Prometheus text exposition from ``/metrics``."""

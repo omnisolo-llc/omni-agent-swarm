@@ -127,6 +127,19 @@ fn estimate_event_bytes(ev: &SwarmEvent) -> usize {
             .saturating_add(tool.len())
             .saturating_add(decision.len())
             .saturating_add(tool_call_id.as_ref().map_or(0, String::len)),
+        SwarmEventKind::PermissionRequested { request_id, tool, input_digest, ui_nonce, command } => 48usize
+            .saturating_add(request_id.len())
+            .saturating_add(tool.len())
+            .saturating_add(input_digest.len())
+            .saturating_add(ui_nonce.len())
+            .saturating_add(command.as_ref().map_or(0, String::len)),
+        SwarmEventKind::QuestionAsked { question_id, prompt, options } => 32usize
+            .saturating_add(question_id.len())
+            .saturating_add(prompt.len())
+            .saturating_add(options.iter().map(String::len).sum::<usize>()),
+        SwarmEventKind::SessionSteered { message_id, delivery_mode } => {
+            32usize.saturating_add(message_id.len()).saturating_add(delivery_mode.len())
+        }
         SwarmEventKind::UsageUpdate { .. } => 64,
         SwarmEventKind::QuotaRotated { from_slot, to_slot, reason } => {
             32usize.saturating_add(from_slot.len()).saturating_add(to_slot.len()).saturating_add(reason.len())

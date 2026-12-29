@@ -19,6 +19,7 @@
 pub mod capsule;
 pub mod checkpoint;
 pub mod cockpit;
+pub mod dispatch_lifecycle;
 pub mod error;
 pub mod event;
 pub mod harness;
@@ -43,11 +44,15 @@ pub use checkpoint::{
     SessionCheckpoint, SessionCheckpointStore, plan_fork_checkpoint, trace_ancestry, validate_session_id,
 };
 pub use cockpit::{
-    ApprovalActor, CommandPatternError, PendingPermissionRequest, PermissionApproval, PermissionGate,
+    ApprovalActor, CommandPatternError, PendingPermissionRequest, PermissionApproval, PermissionDenial, PermissionGate,
     PermissionGateError, PermissionGrant, PermissionScope, PriorityInboxCategory, PriorityInboxItem,
     QueuedMessageDelivery, SessionAttentionState, canonical_tool_input_digest, canonical_tool_input_json,
     command_matches_pattern, is_dangerous_command_pattern, rank_priority_inbox, should_deliver_queued_message,
     synthesize_command_pattern,
+};
+pub use dispatch_lifecycle::{
+    CircuitBreakerDecision, DEFAULT_CIRCUIT_BREAKER_FAILURES, DEFAULT_MAX_NESTED_SPAWN_DEPTH, DispatchOutcome,
+    DispatchSafetyError, DispatchSafetyState, LivenessProof, SlotLifecyclePhase, check_nested_spawn_depth,
 };
 pub use error::{Result, SwarmError};
 pub use event::{EventSequencer, SwarmEvent, SwarmEventKind};

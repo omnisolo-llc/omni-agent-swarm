@@ -45,6 +45,7 @@ pub use process_utils::{
 };
 pub use provider::{ExecOutput, ProcessGroupGuard, SandboxProcessWrapper, SandboxProvider, TierPolicy};
 pub use proxy::{
-    Cidr, EgressPolicy, SentinelConfig, SentinelHandle, SentinelProxy, SentinelStats, new_surrogate_token,
+    Cidr, DEFAULT_PROVIDER_ROUTES, EgressPolicy, ProviderRoute, SentinelConfig, SentinelHandle, SentinelProxy,
+    SentinelStats, new_surrogate_token,
 };
 pub use redact::{LeakRedactor, MIN_SECRET_LEN, REDACTED, StreamingLeakRedactor, expand_encoded_variants};

@@ -1,14 +1,14 @@
 //! `agent-swarmd` JSON configuration.
 
-use agent_swarm_core::{McpServerSpec, PayerMode, PermissionMode, Result, SwarmError};
+use agent_swarm_core::{McpServerSpec, PayerMode, PermissionMode, Result, SwarmError, WorktreeBatchConfig};
 use agent_swarm_harnesses::custom::{CustomCliConfig, CustomCliDriver};
 use agent_swarm_harnesses::{
     AcpV1Config, AcpV1Driver, ClaudeCodeConfig, ClaudeCodeDriver, CodexConfig, CodexDriver, DirectApiConfig,
-    DirectApiDriver, HarnessRegistry, OpenCodeDriver,
+    DirectApiDriver, GooseConfig, GooseDriver, HarnessRegistry, OpenCodeDriver,
 };
 use agent_swarm_orchestrator::{
-    OrchestratorConfig, OrchestratorModeConfig, OrchestratorSentinelConfig, SwarmOrchestrator, TaskRetryPolicy,
-    TieredTaskDispatcher, WarmPoolSpec,
+    BurstPolicy, ElasticBurstController, OrchestratorConfig, OrchestratorModeConfig, OrchestratorSentinelConfig,
+    RemoteSwarmBurstTarget, SwarmOrchestrator, TaskRetryPolicy, TieredTaskDispatcher, WarmPoolSpec,
 };
 use agent_swarm_quota::{AuthPool, AuthSlot, BudgetScope, ModelCatalog, PlanQuotaBucket, PoolStrategy, UsageLedger};
 use agent_swarm_sandbox::{
@@ -65,6 +65,24 @@ pub enum HarnessEntry {
         /// Program (default `opencode`).
         #[serde(default)]
         program: Option<String>,
+    },
+    /// Goose CLI (ACP mode, `goose acp`).
+    Goose {
+        /// Program (default `goose`).
+        #[serde(default)]
+        program: Option<String>,
+        /// Optional default `GOOSE_PROVIDER` injected when absent from session env.
+        #[serde(default)]
+        default_provider: Option<String>,
+        /// Optional default `GOOSE_MODEL` injected when absent from session env/model.
+        #[serde(default)]
+        default_model: Option<String>,
+        /// Extra workspace directories passed in ACP `session/new`/`session/load`.
+        #[serde(default)]
+        additional_dirs: Vec<String>,
+        /// Explicit subdirectories (or canonical paths) the ACP `fs/read_text_file` bridge may read outside workspace.
+        #[serde(default)]
+        allowed_read_subpaths: Vec<String>,
     },
     /// Direct OpenAI-compatible HTTP API (`/v1/responses` & `/v1/chat/completions`).
     DirectApi(Box<DirectApiConfig>),
@@ -154,6 +172,24 @@ pub struct ModelTieringConfig {
     /// Initial subscription / API plan quota buckets.
     #[serde(default)]
     pub plan_buckets: Vec<PlanQuotaBucket>,
+}
+
+/// Elastic burst & multi-node federation configuration exposed in [`DaemonConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BurstDaemonConfig {
+    /// Thresholds controlling local vs. remote offload and backpressure.
+    #[serde(default)]
+    pub policy: BurstPolicy,
+    /// Optional remote `agent-swarmd` endpoint URL for overflow dispatches.
+    #[serde(default)]
+    pub target_endpoint: Option<String>,
+    /// Optional daemon environment variable holding the remote bearer token.
+    #[serde(default)]
+    pub target_token_env: Option<String>,
+    /// Allow public internet endpoints (default `false`, fail-closed SSRF guard).
+    #[serde(default)]
+    pub allow_public_hosts: bool,
 }
 
 /// Whole daemon configuration.
@@ -264,6 +300,21 @@ pub struct DaemonConfig {
     /// Optional bounded automatic retry policy for recoverable task failures.
     #[serde(default)]
     pub task_retry: Option<TaskRetryPolicy>,
+    /// Optional elastic burst / multi-node federation controller configuration.
+    #[serde(default)]
+    pub burst: Option<BurstDaemonConfig>,
+    /// Optional parallel git/jj worktree batch configuration.
+    #[serde(default)]
+    pub worktree_batch: Option<WorktreeBatchConfig>,
+    /// Optional custom Cedar policies layered on top of immutable baseline forbids.
+    #[serde(default)]
+    pub cedar_custom_policies: Option<String>,
+    /// Automatically inject the per-session built-in loopback MCP bridge into sessions.
+    #[serde(default)]
+    pub enable_builtin_swarm_mcp: Option<bool>,
+    /// Route non-preapproved ACP permission requests through async HITL `PermissionGate`.
+    #[serde(default)]
+    pub enable_hitl_permissions: Option<bool>,
 }
 
 fn default_harnesses() -> Vec<HarnessEntry> {
@@ -307,6 +358,11 @@ impl Default for DaemonConfig {
             inject_permission_instructions: None,
             additional_dirs: Vec::new(),
             task_retry: None,
+            burst: None,
+            worktree_batch: None,
+            cedar_custom_policies: None,
+            enable_builtin_swarm_mcp: None,
+            enable_hitl_permissions: None,
         }
     }
 }
@@ -438,11 +494,40 @@ impl DaemonConfig {
         if let Some(retry) = self.task_retry {
             cfg.task_retry = retry;
         }
+        cfg.state_dir = Some(state_dir.clone());
+        cfg.worktree_batch = self.worktree_batch.clone();
+        cfg.cedar_custom_policies = self.cedar_custom_policies.clone();
+        if let Some(enable_mcp) = self.enable_builtin_swarm_mcp {
+            cfg.enable_builtin_swarm_mcp = enable_mcp;
+        }
+        if let Some(enable_hitl) = self.enable_hitl_permissions {
+            cfg.enable_hitl_permissions = enable_hitl;
+        }
         let mut builder = SwarmOrchestrator::builder()
             .registry(self.registry(&state_dir)?)
             .auth_pool(Arc::new(self.auth_pool()?))
             .ledger(Arc::new(ledger))
             .config(cfg);
+        if let Some(burst_cfg) = &self.burst {
+            let target = match burst_cfg.target_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(endpoint) => {
+                    let mut ccfg = agent_swarm_client::SwarmClientConfig::new(endpoint);
+                    ccfg.allow_public_hosts = burst_cfg.allow_public_hosts;
+                    if let Some(ref env_var) = burst_cfg.target_token_env {
+                        let tok = std::env::var(env_var).map_err(|_| {
+                            SwarmError::InvalidRequest(format!("burst target_token_env `{env_var}` is not set"))
+                        })?;
+                        ccfg = ccfg.with_bearer_token(tok);
+                    }
+                    let remote = RemoteSwarmBurstTarget::new(ccfg)?.with_wait_timeout(
+                        std::time::Duration::from_millis(burst_cfg.policy.remote_timeout_ms.max(50)),
+                    );
+                    Some(Arc::new(remote) as Arc<dyn agent_swarm_orchestrator::BurstTarget>)
+                }
+                None => None,
+            };
+            builder = builder.burst_controller(Arc::new(ElasticBurstController::new(burst_cfg.policy.clone(), target)));
+        }
         if let Some(mt) = &self.model_tiering {
             builder = builder.tiered_dispatcher(Arc::new(TieredTaskDispatcher::new(
                 mt.catalog.clone(),
@@ -499,6 +584,22 @@ pub fn register_cli_driver(reg: &mut HarnessRegistry, entry: &HarnessEntry) -> R
             };
             reg.register(Arc::new(driver));
         }
+        HarnessEntry::Goose { program, default_provider, default_model, additional_dirs, allowed_read_subpaths } => {
+            let mut acp_cfg = match program {
+                Some(p) => AcpV1Config::new(p.clone(), vec!["acp".to_owned()]).with_name("goose"),
+                None => GooseDriver::default_config(),
+            };
+            acp_cfg.additional_dirs = additional_dirs.clone();
+            acp_cfg.allowed_read_subpaths = allowed_read_subpaths.clone();
+            let mut gcfg = GooseConfig::from_acp(acp_cfg);
+            if let Some(provider) = default_provider {
+                gcfg = gcfg.with_provider(provider.clone());
+            }
+            if let Some(model) = default_model {
+                gcfg = gcfg.with_model(model.clone());
+            }
+            reg.register(Arc::new(GooseDriver::with_goose_config(gcfg)));
+        }
         HarnessEntry::DirectApi(cfg) => {
             reg.register(Arc::new(DirectApiDriver::new((**cfg).clone())));
         }
@@ -535,15 +636,17 @@ mod tests {
     #[test]
     fn registers_real_cli_drivers() {
         let c: DaemonConfig = serde_json::from_str(
-            r#"{"harnesses":[{"type":"codex"},{"type":"claude_code","program":"/opt/claude"},{"type":"open_code"},{"type":"acp_v1","program":"goose","args":["acp"]}]}"#,
+            r#"{"harnesses":[{"type":"codex"},{"type":"claude_code","program":"/opt/claude"},{"type":"open_code"},{"type":"goose","default_provider":"openai","default_model":"gpt-5"},{"type":"acp_v1","program":"goose","args":["acp"]}]}"#,
         )
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let reg = c.registry(dir.path()).unwrap();
         let kinds = reg.kinds();
-        for k in ["codex", "claude_code", "open_code", "acp_v1"] {
+        for k in ["codex", "claude_code", "open_code", "goose", "acp_v1"] {
             assert!(kinds.iter().any(|h| h.as_wire() == k), "{k} registered");
         }
+        let goose_caps = reg.capabilities(&agent_swarm_core::HarnessKind::Goose).expect("goose capabilities");
+        assert!(goose_caps.streaming && goose_caps.native_resume && goose_caps.permission_requests);
     }
 
     #[test]

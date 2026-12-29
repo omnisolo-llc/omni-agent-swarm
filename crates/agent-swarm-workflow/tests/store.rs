@@ -226,3 +226,70 @@ fn assert_unique_and_complete(claimed: Vec<String>, expected: usize) {
     assert_eq!(claimed.len(), expected, "every task claimed exactly once");
     assert_eq!(unique.len(), expected, "no task claimed twice");
 }
+
+#[test]
+fn depth_cap_four_circuit_breaker_three_and_proof_based_abandon() {
+    use agent_swarm_core::{LivenessProof, SlotLifecyclePhase};
+
+    let store = SqliteTaskQueueStore::open_in_memory().unwrap().with_max_attempts(10);
+
+    // Nested spawn depth > 4 must be rejected fail-closed.
+    let mut too_deep = TaskDag::new("deep-plan");
+    too_deep.add_task(DagTaskSpec::new("d5", "deep-plan", "too deep").with_spawn_depth(5));
+    assert!(matches!(store.enqueue_plan(&too_deep, 1), Err(WorkflowError::InvalidDag(_))));
+
+    // Depth 4 is allowed.
+    let mut ok_dag = TaskDag::new("safe-plan");
+    ok_dag.add_task(DagTaskSpec::new("t-cb", "safe-plan", "circuit breaker").with_spawn_depth(4));
+    ok_dag.add_task(DagTaskSpec::new("t-ab", "safe-plan", "abandon safety").with_spawn_depth(1));
+    store.enqueue_plan(&ok_dag, 10).unwrap();
+
+    // 3-failure per-task circuit breaker trips at failure 3 even when max_attempts = 10.
+    for attempt in 1..=2 {
+        let claimed = store.claim_next_ready("w1", 1_000, 10 + attempt as i64).unwrap().unwrap();
+        assert_eq!(claimed.task_id, "t-cb");
+        assert_eq!(
+            store.fail_task("t-cb", "w1", attempt, "transient", true, 20 + attempt as i64).unwrap(),
+            TaskStatus::Pending
+        );
+    }
+    let third = store.claim_next_ready("w1", 1_000, 30).unwrap().unwrap();
+    assert_eq!(third.task_id, "t-cb");
+    assert_eq!(store.fail_task("t-cb", "w1", 3, "third failure", true, 31).unwrap(), TaskStatus::Failed);
+    let broken = store.get_task("t-cb").unwrap().unwrap();
+    assert!(broken.circuit_broken);
+    assert_eq!(broken.failure_count, 3);
+
+    // Abandon advances fence_token into StopUnknown and blocks blind re-claim.
+    let ab = store.claim_next_ready("w2", 1_000, 40).unwrap().unwrap();
+    assert_eq!(ab.task_id, "t-ab");
+    let prev_fence = ab.fence_token;
+    let abandoned = store.abandon_task_lease("t-ab", "w2", 1, "worker silent", 41).unwrap();
+    assert_eq!(abandoned.fence_token, prev_fence + 1);
+    assert_eq!(abandoned.lifecycle_phase, SlotLifecyclePhase::StopUnknown);
+    assert!(store.claim_next_ready("w3", 1_000, 5_000).unwrap().is_none(), "StopUnknown must not blind-retry");
+
+    // Silence/Unverifiable never prove Destroyed.
+    assert!(store.mark_task_destroyed("t-ab", &LivenessProof::SilentTimeout { elapsed_ms: 9_000 }, 5_001).is_err());
+    assert!(
+        store.mark_task_destroyed("t-ab", &LivenessProof::Unverifiable { reason: "restarted".into() }, 5_002).is_err()
+    );
+    let destroyed = store
+        .mark_task_destroyed(
+            "t-ab",
+            &LivenessProof::ExitConfirmed {
+                exit_code: Some(137),
+                signal: Some(9),
+                source: "waitpid".into(),
+                observed_at_ms: 5_003,
+            },
+            5_003,
+        )
+        .unwrap();
+    assert_eq!(destroyed.lifecycle_phase, SlotLifecyclePhase::Destroyed);
+    assert_eq!(destroyed.status, TaskStatus::Pending, "proven destruction unlocks safe re-claim");
+    let reclaimed = store.claim_next_ready("w3", 1_000, 5_004).unwrap().expect("reclaimable after ExitConfirmed");
+    assert_eq!(reclaimed.task_id, "t-ab");
+    assert_eq!(reclaimed.attempt, 2);
+    assert_eq!(store.list_tasks_for_plan("safe-plan").unwrap().len(), 2);
+}

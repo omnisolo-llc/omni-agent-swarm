@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agent-swarm-client"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
  "agent-swarm-core",
  "agent-swarm-harnesses",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "agent-swarm-core"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
  "hex",
  "serde",
@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "agent-swarm-harnesses"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
  "agent-swarm-core",
  "agent-swarm-quota",
@@ -60,11 +60,12 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
 name = "agent-swarm-memory"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
  "agent-swarm-core",
  "agent-swarm-sandbox",
@@ -83,14 +84,16 @@ dependencies = [
 
 [[package]]
 name = "agent-swarm-orchestrator"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
  "agent-swarm-client",
  "agent-swarm-core",
  "agent-swarm-harnesses",
+ "agent-swarm-memory",
  "agent-swarm-proto",
  "agent-swarm-quota",
  "agent-swarm-sandbox",
+ "agent-swarm-workflow",
  "async-trait",
  "axum",
  "bytes",
@@ -98,6 +101,7 @@ dependencies = [
  "parking_lot",
  "prost",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -110,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "agent-swarm-proto"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
  "agent-swarm-core",
  "prost",
@@ -119,8 +123,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-swarm-pty"
+version = "0.6.0"
+dependencies = [
+ "libc",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "agent-swarm-quota"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
  "agent-swarm-core",
  "hdrhistogram",
@@ -136,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "agent-swarm-room"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -156,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "agent-swarm-sandbox"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
  "agent-swarm-core",
  "async-trait",
@@ -176,26 +196,33 @@ dependencies = [
  "omni-policy",
  "parking_lot",
  "regex",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tracing",
  "url",
  "uuid",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
 name = "agent-swarm-server"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
+ "agent-swarm-client",
  "agent-swarm-core",
  "agent-swarm-harnesses",
+ "agent-swarm-memory",
  "agent-swarm-orchestrator",
  "agent-swarm-proto",
  "agent-swarm-quota",
  "agent-swarm-sandbox",
+ "agent-swarm-workflow",
  "axum",
  "base64 0.22.1",
  "bytes",
@@ -217,8 +244,9 @@ dependencies = [
 
 [[package]]
 name = "agent-swarm-workflow"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
+ "agent-swarm-core",
  "parking_lot",
  "petgraph 0.8.3",
  "rusqlite",

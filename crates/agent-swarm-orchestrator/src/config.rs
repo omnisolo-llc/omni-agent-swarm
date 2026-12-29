@@ -2,11 +2,15 @@
 
 use crate::lifecycle::DEFAULT_MIN_RETRY_COOLDOWN_MS;
 use crate::retry::TaskRetryPolicy;
-use agent_swarm_core::{HarnessKind, McpServerSpec, PayerMode, PermissionMode, Result, SandboxTier, SwarmError};
-use agent_swarm_sandbox::{Cidr, TierPolicy};
+use agent_swarm_core::{
+    DEFAULT_MAX_NESTED_SPAWN_DEPTH, HarnessKind, McpServerSpec, PayerMode, PermissionMode, Result, SandboxTier,
+    SwarmError, WorktreeBatchConfig,
+};
+use agent_swarm_sandbox::{Cidr, ProviderRoute, TierPolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 /// Embedded Sentinel egress proxy settings for [`SwarmOrchestrator`](crate::SwarmOrchestrator).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +39,18 @@ pub struct OrchestratorSentinelConfig {
     /// Mapping of auth-slot env variable name (e.g. `OPENAI_API_KEY`) to
     /// allowed upstream host domain suffixes for surrogate token swapping.
     pub surrogate_hosts: BTreeMap<String, Vec<String>>,
+    /// Register built-in per-provider loopback reverse-proxy routes
+    /// (`/openai`, `/anthropic`, `/gemini`) on the embedded Sentinel proxy.
+    #[serde(default)]
+    pub enable_default_provider_routes: bool,
+    /// Additional (or overriding) per-provider loopback reverse-proxy routes
+    /// forwarded to [`SentinelConfig::provider_routes`](agent_swarm_sandbox::SentinelConfig::provider_routes).
+    #[serde(default)]
+    pub provider_routes: Vec<ProviderRoute>,
+    /// Additional DER-encoded CA root certificates trusted for upstream TLS
+    /// connections on `provider_routes` (tests/enterprise CAs; never deserialized from JSON).
+    #[serde(default, skip_serializing, skip_deserializing)]
+    pub custom_root_certs_der: Vec<Vec<u8>>,
 }
 
 impl Default for OrchestratorSentinelConfig {
@@ -48,6 +64,9 @@ impl Default for OrchestratorSentinelConfig {
             blocked_domains: None,
             allow_private_for_tests: Vec::new(),
             surrogate_hosts: BTreeMap::new(),
+            enable_default_provider_routes: false,
+            provider_routes: Vec::new(),
+            custom_root_certs_der: Vec::new(),
         }
     }
 }
@@ -165,6 +184,28 @@ pub struct OrchestratorConfig {
     /// Bounded automatic retry policy for recoverable task failures.
     #[serde(default)]
     pub task_retry: TaskRetryPolicy,
+    /// Optional durable state directory for SQLite WAL databases and atomic `0600` checkpoints.
+    #[serde(default)]
+    pub state_dir: Option<PathBuf>,
+    /// Optional custom Cedar policies layered on top of immutable `omni-policy` agent baseline forbids.
+    #[serde(default)]
+    pub cedar_custom_policies: Option<String>,
+    /// Maximum nested subagent/worker spawn depth (default `4`, hard-capped at `4`).
+    #[serde(default = "default_max_nested_spawn_depth")]
+    pub max_nested_spawn_depth: u32,
+    /// Optional parallel git/jj worktree batch configuration.
+    #[serde(default)]
+    pub worktree_batch: Option<WorktreeBatchConfig>,
+    /// Automatically inject the per-session built-in loopback MCP bridge (`agent_swarm`) into spawned sessions.
+    #[serde(default)]
+    pub enable_builtin_swarm_mcp: bool,
+    /// Route non-preapproved ACP permission requests through the async HITL `PermissionGate`.
+    #[serde(default)]
+    pub enable_hitl_permissions: bool,
+}
+
+fn default_max_nested_spawn_depth() -> u32 {
+    DEFAULT_MAX_NESTED_SPAWN_DEPTH
 }
 
 fn default_true() -> bool {
@@ -253,6 +294,12 @@ impl Default for OrchestratorConfig {
             inject_permission_instructions: true,
             additional_dirs: Vec::new(),
             task_retry: TaskRetryPolicy::default(),
+            state_dir: None,
+            cedar_custom_policies: None,
+            max_nested_spawn_depth: DEFAULT_MAX_NESTED_SPAWN_DEPTH,
+            worktree_batch: None,
+            enable_builtin_swarm_mcp: false,
+            enable_hitl_permissions: false,
         }
     }
 }

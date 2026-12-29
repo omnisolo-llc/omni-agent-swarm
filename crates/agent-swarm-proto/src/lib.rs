@@ -24,12 +24,42 @@ pub mod rpc_paths {
     pub const SUBMIT_TASK: &str = "/agent_swarm.v1.AgentSwarmService/SubmitTask";
     pub const GET_TASK: &str = "/agent_swarm.v1.AgentSwarmService/GetTask";
     pub const STREAM_EVENTS: &str = "/agent_swarm.v1.AgentSwarmService/StreamEvents";
+    pub const GET_TASK_TRAJECTORY: &str = "/agent_swarm.v1.AgentSwarmService/GetTaskTrajectory";
     pub const CANCEL_TASK: &str = "/agent_swarm.v1.AgentSwarmService/CancelTask";
     pub const CANCEL_SESSION: &str = "/agent_swarm.v1.AgentSwarmService/CancelSession";
     pub const EXPORT_CAPSULE: &str = "/agent_swarm.v1.AgentSwarmService/ExportCapsule";
     pub const CLOSE_SESSION: &str = "/agent_swarm.v1.AgentSwarmService/CloseSession";
     pub const GET_POOL_STATUS: &str = "/agent_swarm.v1.AgentSwarmService/GetPoolStatus";
     pub const GET_QUOTA_STATUS: &str = "/agent_swarm.v1.AgentSwarmService/GetQuotaStatus";
+    pub const GET_MODEL_TIERS: &str = "/agent_swarm.v1.AgentSwarmService/GetModelTiers";
+    pub const SELECT_MODEL: &str = "/agent_swarm.v1.AgentSwarmService/SelectModel";
+    pub const PLAN_WORKFLOW: &str = "/agent_swarm.v1.AgentSwarmService/PlanWorkflow";
+    pub const UPDATE_BUCKETS: &str = "/agent_swarm.v1.AgentSwarmService/UpdateBuckets";
+    pub const SCHEDULER_TICK: &str = "/agent_swarm.v1.AgentSwarmService/SchedulerTick";
+    pub const RECORD_PROBE_RESULT: &str = "/agent_swarm.v1.AgentSwarmService/RecordProbeResult";
+    pub const CREATE_RUN: &str = "/agent_swarm.v1.AgentSwarmService/CreateRun";
+    pub const SUBMIT_DAG: &str = "/agent_swarm.v1.AgentSwarmService/SubmitDag";
+    pub const CLAIM_TASK: &str = "/agent_swarm.v1.AgentSwarmService/ClaimTask";
+    pub const UPDATE_WORKFLOW_TASK: &str = "/agent_swarm.v1.AgentSwarmService/UpdateWorkflowTask";
+    pub const ABANDON_DISPATCH: &str = "/agent_swarm.v1.AgentSwarmService/AbandonDispatch";
+    pub const RELEASE_SLOT: &str = "/agent_swarm.v1.AgentSwarmService/ReleaseSlot";
+    pub const POST_MESSAGE: &str = "/agent_swarm.v1.AgentSwarmService/PostMessage";
+    pub const READ_BOARD: &str = "/agent_swarm.v1.AgentSwarmService/ReadBoard";
+    pub const START_DELIBERATION: &str = "/agent_swarm.v1.AgentSwarmService/StartDeliberation";
+    pub const PROPOSE_DELIBERATION: &str = "/agent_swarm.v1.AgentSwarmService/ProposeDeliberation";
+    pub const CRITIQUE_DELIBERATION: &str = "/agent_swarm.v1.AgentSwarmService/CritiqueDeliberation";
+    pub const EXECUTE_DELIBERATION: &str = "/agent_swarm.v1.AgentSwarmService/ExecuteDeliberation";
+    pub const CREATE_DECISION_GATE: &str = "/agent_swarm.v1.AgentSwarmService/CreateDecisionGate";
+    pub const LIST_PENDING_PERMISSIONS: &str = "/agent_swarm.v1.AgentSwarmService/ListPendingPermissions";
+    pub const RESOLVE_PERMISSION: &str = "/agent_swarm.v1.AgentSwarmService/ResolvePermission";
+    pub const STEER_SESSION: &str = "/agent_swarm.v1.AgentSwarmService/SteerSession";
+    pub const QUEUE_FOLLOW_UP: &str = "/agent_swarm.v1.AgentSwarmService/QueueFollowUp";
+    pub const ANSWER_QUESTION: &str = "/agent_swarm.v1.AgentSwarmService/AnswerQuestion";
+    pub const FORK_SESSION: &str = "/agent_swarm.v1.AgentSwarmService/ForkSession";
+    pub const REWIND_SESSION: &str = "/agent_swarm.v1.AgentSwarmService/RewindSession";
+    pub const QUERY_MEMORY: &str = "/agent_swarm.v1.AgentSwarmService/QueryMemory";
+    pub const PROPOSE_MEMORY: &str = "/agent_swarm.v1.AgentSwarmService/ProposeMemory";
+    pub const LIST_FEDERATED_DISPATCHES: &str = "/agent_swarm.v1.AgentSwarmService/ListFederatedDispatches";
 }
 
 /// Convert [`HarnessKind`] into its Protobuf representation.
@@ -600,6 +630,9 @@ pub fn event_type_label(kind: &SwarmEventKind) -> &'static str {
         SwarmEventKind::AgentThoughtChunk { .. } => "agent_thought_chunk",
         SwarmEventKind::ToolCall { .. } => "tool_call",
         SwarmEventKind::PermissionDecision { .. } => "permission_decision",
+        SwarmEventKind::PermissionRequested { .. } => "permission_requested",
+        SwarmEventKind::QuestionAsked { .. } => "question_asked",
+        SwarmEventKind::SessionSteered { .. } => "session_steered",
         SwarmEventKind::UsageUpdate { .. } => "usage_update",
         SwarmEventKind::QuotaRotated { .. } => "quota_rotated",
         SwarmEventKind::HarnessFallback { .. } => "harness_fallback",
@@ -648,6 +681,28 @@ pub fn event_to_pb(ev: &SwarmEvent) -> pb::SwarmEvent {
                 tool: tool.clone(),
                 decision: decision.clone(),
                 tool_call_id: tool_call_id.clone(),
+            })
+        }
+        SwarmEventKind::PermissionRequested { request_id, tool, input_digest, ui_nonce, command } => {
+            pb::swarm_event::Payload::PermissionRequested(pb::PermissionRequested {
+                request_id: request_id.clone(),
+                tool: tool.clone(),
+                input_digest: input_digest.clone(),
+                ui_nonce: ui_nonce.clone(),
+                command: command.clone(),
+            })
+        }
+        SwarmEventKind::QuestionAsked { question_id, prompt, options } => {
+            pb::swarm_event::Payload::QuestionAsked(pb::QuestionAsked {
+                question_id: question_id.clone(),
+                prompt: prompt.clone(),
+                options: options.clone(),
+            })
+        }
+        SwarmEventKind::SessionSteered { message_id, delivery_mode } => {
+            pb::swarm_event::Payload::SessionSteered(pb::SessionSteered {
+                message_id: message_id.clone(),
+                delivery_mode: delivery_mode.clone(),
             })
         }
         SwarmEventKind::UsageUpdate { usage } => {

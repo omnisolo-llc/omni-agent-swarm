@@ -535,4 +535,43 @@ describe("TypeScript Proto3 Wire Codec", () => {
     };
     expect(decodeSwarmEvent(encodeSwarmEvent(perm))).toEqual(perm);
   });
+
+  it("round-trips PermissionRequested, QuestionAsked, and SessionSteered events", () => {
+    const events: SwarmEvent[] = [
+      {
+        seq: 10,
+        task_id: "tsk_hitl",
+        session_id: "ses_1",
+        ts_ms: 1700000000010,
+        type: "permission_requested",
+        request_id: "perm_1",
+        tool: "shell",
+        input_digest: "a".repeat(64),
+        ui_nonce: "nonce_1",
+        command: "cargo test",
+      },
+      {
+        seq: 11,
+        task_id: "tsk_hitl",
+        session_id: "ses_1",
+        ts_ms: 1700000000011,
+        type: "question_asked",
+        question_id: "gate_1",
+        prompt: "Proceed?",
+        options: ["yes", "no"],
+      },
+      {
+        seq: 12,
+        task_id: "tsk_hitl",
+        session_id: "ses_1",
+        ts_ms: 1700000000012,
+        type: "session_steered",
+        message_id: "msg_1",
+        delivery_mode: "deliver_on_next_step",
+      },
+    ];
+    for (const ev of events) {
+      expect(decodeSwarmEvent(encodeSwarmEvent(ev))).toEqual(ev);
+    }
+  });
 });

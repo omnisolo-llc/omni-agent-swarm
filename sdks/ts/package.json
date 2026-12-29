@@ -1,6 +1,6 @@
 {
   "name": "@omnisolo/agent-swarm",
-  "version": "0.3.0",
+  "version": "0.6.0",
   "description": "Zero-dependency TypeScript Protobuf client for the agent-swarm orchestration daemon (agent-swarmd).",
   "license": "Apache-2.0",
   "author": "OmniSolo LLC and agent-swarm contributors",

@@ -429,6 +429,25 @@ message PermissionDecision {
   optional string tool_call_id = 3;
 }
 
+message PermissionRequested {
+  string request_id = 1;
+  string tool = 2;
+  string input_digest = 3;
+  string ui_nonce = 4;
+  optional string command = 5;
+}
+
+message QuestionAsked {
+  string question_id = 1;
+  string prompt = 2;
+  repeated string options = 3;
+}
+
+message SessionSteered {
+  string message_id = 1;
+  string delivery_mode = 2;
+}
+
 message UsageUpdate {
   Usage usage = 1;
 }
@@ -485,6 +504,9 @@ message SwarmEvent {
     Log log = 21;
     Heartbeat heartbeat = 22;
     Finished finished = 23;
+    PermissionRequested permission_requested = 24;
+    QuestionAsked question_asked = 25;
+    SessionSteered session_steered = 26;
   }
 }
 
@@ -617,6 +639,405 @@ message GetPoolStatusRequest {}
 
 message GetQuotaStatusRequest {}
 
+// ---------------------------------------------------------------------------
+// Trajectory, Model Tiering & Quota Scheduler
+// ---------------------------------------------------------------------------
+
+message GetTaskTrajectoryRequest {
+  string task_id = 1;
+}
+
+message TrajectoryDocumentResponse {
+  string task_id = 1;
+  string status = 2;
+  // Canonical TrajectoryDocument JSON payload (schema_version = 1).
+  string document_json = 3;
+}
+
+message GetModelTiersRequest {}
+
+message JsonPayloadResponse {
+  string payload_json = 1;
+}
+
+message SelectModelRequest {
+  optional string tier = 1;
+  optional string role = 2;
+  optional string fallback = 3;
+  optional string strategy = 4;
+  optional string avoid_family = 5;
+}
+
+message PlanWorkflowRequest {
+  uint32 executor_count = 1;
+}
+
+message UpdateBucketsRequest {
+  string buckets_json = 1;
+}
+
+message SchedulerTickRequest {}
+
+message RecordProbeResultRequest {
+  string plan_id = 1;
+  string bucket_id = 2;
+  string evaluation = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Agent Workflow (Runs, DAG, Claims, Board, Decision Gates, Lifecycle)
+// ---------------------------------------------------------------------------
+
+message CreateRunRequest {
+  optional string run_id = 1;
+  optional string plan_id = 2;
+  optional string coordinator_session_id = 3;
+  map<string, string> metadata = 4;
+}
+
+message RunRecord {
+  string run_id = 1;
+  optional string tenant_id = 2;
+  optional string plan_id = 3;
+  optional string coordinator_session_id = 4;
+  string status = 5;
+  uint64 created_at_ms = 6;
+  uint64 updated_at_ms = 7;
+}
+
+message DagTaskSpec {
+  string task_id = 1;
+  string title = 2;
+  string description = 3;
+  uint32 priority = 4;
+  repeated string dependencies = 5;
+  string payload_json = 6;
+  optional string required_role = 7;
+  uint32 spawn_depth = 8;
+}
+
+message SubmitDagRequest {
+  optional string run_id = 1;
+  string plan_id = 2;
+  repeated DagTaskSpec tasks = 3;
+}
+
+message PlanProgress {
+  string plan_id = 1;
+  uint32 total = 2;
+  uint32 pending = 3;
+  uint32 in_progress = 4;
+  uint32 completed = 5;
+  uint32 failed = 6;
+  uint32 cancelled = 7;
+}
+
+message ClaimTaskRequest {
+  string agent_id = 1;
+  optional string role = 2;
+  int64 lease_ttl_ms = 3;
+}
+
+message WorkflowTaskRecord {
+  string task_id = 1;
+  string plan_id = 2;
+  string title = 3;
+  string status = 4;
+  uint32 attempt = 5;
+  uint32 max_attempts = 6;
+  uint32 spawn_depth = 7;
+  uint64 fence_token = 8;
+  string lifecycle_phase = 9;
+  uint32 failure_count = 10;
+  bool circuit_broken = 11;
+  string payload_json = 12;
+  optional string result_json = 13;
+  optional string error_text = 14;
+}
+
+message ClaimTaskResponse {
+  optional WorkflowTaskRecord task = 1;
+}
+
+message UpdateWorkflowTaskRequest {
+  optional string run_id = 1;
+  string task_id = 2;
+  string agent_id = 3;
+  uint32 attempt = 4;
+  // complete | fail | abandon
+  string action = 5;
+  optional string result_json = 6;
+  optional string error_text = 7;
+  bool retryable = 8;
+}
+
+message AbandonDispatchRequest {
+  string dispatch_id = 1;
+  uint64 next_fence = 2;
+  string reason = 3;
+  // silent_timeout | unverifiable
+  string proof_kind = 4;
+  uint64 elapsed_ms = 5;
+}
+
+message AbandonDispatchResponse {
+  string dispatch_id = 1;
+  string session_id = 2;
+  uint64 previous_fence = 3;
+  uint64 new_fence = 4;
+  string lifecycle_phase = 5;
+}
+
+message ReleaseSlotRequest {
+  string dispatch_id = 1;
+  bool archive_trajectory = 2;
+  bool delete_worktree = 3;
+  optional string force_reason = 4;
+}
+
+message ReleaseSlotResponse {
+  string dispatch_id = 1;
+  string session_id = 2;
+  string lifecycle_phase = 3;
+  bool trajectory_archived = 4;
+  bool worktree_deleted = 5;
+}
+
+message PostMessageRequest {
+  string topic = 1;
+  string sender_id = 2;
+  string kind = 3;
+  string payload_json = 4;
+  optional string run_id = 5;
+}
+
+message BoardMessage {
+  string event_id = 1;
+  string topic = 2;
+  string sender_id = 3;
+  string kind = 4;
+  string payload_json = 5;
+  int64 timestamp_ms = 6;
+}
+
+message ReadBoardRequest {
+  string topic = 1;
+  uint32 limit = 2;
+}
+
+message ReadBoardResponse {
+  string topic = 1;
+  repeated BoardMessage messages = 2;
+}
+
+message StartDeliberationRequest {
+  optional string deliberation_id = 1;
+  uint32 min_approvals = 2;
+  uint32 max_rounds = 3;
+  bool require_cross_family_critic = 4;
+}
+
+message ProposeDeliberationRequest {
+  string deliberation_id = 1;
+  string agent_id = 2;
+  optional string proposer_family = 3;
+  string plan_id = 4;
+  repeated DagTaskSpec tasks = 5;
+  string rationale = 6;
+}
+
+message CritiqueDeliberationRequest {
+  string deliberation_id = 1;
+  string critic_id = 2;
+  optional string critic_family = 3;
+  // approve | request_changes | reject
+  string verdict = 4;
+  string comments = 5;
+}
+
+message ExecuteDeliberationRequest {
+  string deliberation_id = 1;
+}
+
+message DeliberationSnapshotRecord {
+  string deliberation_id = 1;
+  string phase = 2;
+  uint32 approvals = 3;
+  uint32 turns_count = 4;
+}
+
+message CreateDecisionGateRequest {
+  optional string run_id = 1;
+  string session_id = 2;
+  string kind = 3;
+  string prompt = 4;
+  repeated string options = 5;
+}
+
+message DecisionGateRecord {
+  string gate_id = 1;
+  optional string run_id = 2;
+  string session_id = 3;
+  string kind = 4;
+  string prompt = 5;
+  repeated string options = 6;
+  string status = 7;
+  optional string answer_json = 8;
+  optional string actor = 9;
+  uint64 created_at_ms = 10;
+  optional uint64 resolved_at_ms = 11;
+}
+
+// ---------------------------------------------------------------------------
+// Async HITL Permissions, Steering & Questions
+// ---------------------------------------------------------------------------
+
+message ListPendingPermissionsRequest {
+  optional string session_id = 1;
+}
+
+message PendingPermission {
+  string request_id = 1;
+  string session_id = 2;
+  optional string task_id = 3;
+  string tool_name = 4;
+  string input_digest = 5;
+  optional string command = 6;
+  string ui_nonce = 7;
+  uint64 created_at_ms = 8;
+}
+
+message ListPendingPermissionsResponse {
+  repeated PendingPermission requests = 1;
+}
+
+message ResolvePermissionRequest {
+  string request_id = 1;
+  bool approve = 2;
+  // human_ui | coordinator
+  string actor_kind = 3;
+  optional string ui_nonce = 4;
+  optional string coordinator_id = 5;
+  optional string input_digest = 6;
+  // once | for_this_session | always
+  optional string scope = 7;
+  optional string pattern = 8;
+  optional string reason = 9;
+}
+
+message ResolvePermissionResponse {
+  string request_id = 1;
+  bool approved = 2;
+  string detail = 3;
+}
+
+message SteerSessionRequest {
+  string session_id = 1;
+  string content = 2;
+}
+
+message QueueFollowUpRequest {
+  string session_id = 1;
+  string content = 2;
+}
+
+message QueuedMessageResponse {
+  string message_id = 1;
+  string session_id = 2;
+  string delivery_mode = 3;
+  uint64 created_at_ms = 4;
+}
+
+message AnswerQuestionRequest {
+  string gate_id = 1;
+  string answer_json = 2;
+  string actor = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Session Checkpoints (Fork / Rewind), Memory & Federation
+// ---------------------------------------------------------------------------
+
+message ForkSessionRequest {
+  string parent_session_id = 1;
+  optional string child_session_id = 2;
+  optional string child_working_dir = 3;
+  optional string child_worktree_path = 4;
+  uint32 max_lineage_depth = 5;
+}
+
+message RewindSessionRequest {
+  string session_id = 1;
+  optional uint64 target_turn = 2;
+  optional string restore_workspace_ref = 3;
+}
+
+message SessionCheckpointRecord {
+  string session_id = 1;
+  string harness_id = 2;
+  string working_dir = 3;
+  string status = 4;
+  optional string parent_session_id = 5;
+  uint32 lineage_depth = 6;
+  optional string worktree_path = 7;
+  optional string storage_generation = 8;
+  map<string, string> metadata = 9;
+}
+
+message QueryMemoryRequest {
+  string namespace = 1;
+  string query = 2;
+  uint32 limit = 3;
+}
+
+message MemoryHitRecord {
+  string memory_id = 1;
+  string namespace = 2;
+  string key = 3;
+  string title = 4;
+  string content = 5;
+  double score = 6;
+}
+
+message QueryMemoryResponse {
+  repeated MemoryHitRecord hits = 1;
+}
+
+message ProposeMemoryRequest {
+  string namespace = 1;
+  string key = 2;
+  string title = 3;
+  string content = 4;
+  repeated string tags = 5;
+  bool auto_accept = 6;
+}
+
+message MemoryProposalRecord {
+  string proposal_id = 1;
+  string namespace = 2;
+  string key = 3;
+  string status = 4;
+  optional string accepted_memory_id = 5;
+}
+
+message ListFederatedDispatchesRequest {}
+
+message FederatedDispatchRecord {
+  string federated_id = 1;
+  string local_task_id = 2;
+  string target_endpoint = 3;
+  optional string remote_task_id = 4;
+  string status = 5;
+  uint64 seq = 6;
+  uint64 redactions_applied = 7;
+  uint64 created_at_ms = 8;
+  uint64 updated_at_ms = 9;
+}
+
+message ListFederatedDispatchesResponse {
+  repeated FederatedDispatchRecord dispatches = 1;
+}
+
 service AgentSwarmService {
   // POST /v1/tasks[?wait=true]
   rpc SubmitTask(SubmitTaskRequest) returns (SubmitTaskResponse);
@@ -624,6 +1045,8 @@ service AgentSwarmService {
   rpc GetTask(GetTaskRequest) returns (TaskStatusResponse);
   // GET /v1/tasks/{id}/events?after_seq=N (SSE); ends after `finished`.
   rpc StreamEvents(StreamEventsRequest) returns (stream SwarmEvent);
+  // GET /v1/tasks/{id}/trajectory
+  rpc GetTaskTrajectory(GetTaskTrajectoryRequest) returns (TrajectoryDocumentResponse);
   // POST /v1/tasks/{id}/cancel
   rpc CancelTask(CancelTaskRequest) returns (CancelResponse);
   // POST /v1/sessions/{id}/cancel
@@ -636,4 +1059,62 @@ service AgentSwarmService {
   rpc GetPoolStatus(GetPoolStatusRequest) returns (PoolStatus);
   // GET /v1/quota/status
   rpc GetQuotaStatus(GetQuotaStatusRequest) returns (QuotaStatus);
+  // GET /v1/models/tiers
+  rpc GetModelTiers(GetModelTiersRequest) returns (JsonPayloadResponse);
+  // POST /v1/models/select
+  rpc SelectModel(SelectModelRequest) returns (JsonPayloadResponse);
+  // POST /v1/models/plan-workflow
+  rpc PlanWorkflow(PlanWorkflowRequest) returns (JsonPayloadResponse);
+  // POST /v1/models/buckets
+  rpc UpdateBuckets(UpdateBucketsRequest) returns (JsonPayloadResponse);
+  // POST /v1/quota/scheduler/tick
+  rpc SchedulerTick(SchedulerTickRequest) returns (JsonPayloadResponse);
+  // POST /v1/quota/scheduler/probe-result
+  rpc RecordProbeResult(RecordProbeResultRequest) returns (JsonPayloadResponse);
+  // POST /v1/workflow/runs
+  rpc CreateRun(CreateRunRequest) returns (RunRecord);
+  // POST /v1/workflow/dags
+  rpc SubmitDag(SubmitDagRequest) returns (PlanProgress);
+  // POST /v1/workflow/tasks/claim
+  rpc ClaimTask(ClaimTaskRequest) returns (ClaimTaskResponse);
+  // POST /v1/workflow/tasks/update
+  rpc UpdateWorkflowTask(UpdateWorkflowTaskRequest) returns (WorkflowTaskRecord);
+  // POST /v1/dispatches/abandon
+  rpc AbandonDispatch(AbandonDispatchRequest) returns (AbandonDispatchResponse);
+  // POST /v1/dispatches/release
+  rpc ReleaseSlot(ReleaseSlotRequest) returns (ReleaseSlotResponse);
+  // POST /v1/workflow/board/messages
+  rpc PostMessage(PostMessageRequest) returns (BoardMessage);
+  // POST /v1/workflow/board/read
+  rpc ReadBoard(ReadBoardRequest) returns (ReadBoardResponse);
+  // POST /v1/workflow/deliberations/start
+  rpc StartDeliberation(StartDeliberationRequest) returns (DeliberationSnapshotRecord);
+  // POST /v1/workflow/deliberations/propose
+  rpc ProposeDeliberation(ProposeDeliberationRequest) returns (DeliberationSnapshotRecord);
+  // POST /v1/workflow/deliberations/critique
+  rpc CritiqueDeliberation(CritiqueDeliberationRequest) returns (DeliberationSnapshotRecord);
+  // POST /v1/workflow/deliberations/execute
+  rpc ExecuteDeliberation(ExecuteDeliberationRequest) returns (DeliberationSnapshotRecord);
+  // POST /v1/hitl/decision-gates
+  rpc CreateDecisionGate(CreateDecisionGateRequest) returns (DecisionGateRecord);
+  // GET /v1/hitl/permissions
+  rpc ListPendingPermissions(ListPendingPermissionsRequest) returns (ListPendingPermissionsResponse);
+  // POST /v1/hitl/permissions/resolve
+  rpc ResolvePermission(ResolvePermissionRequest) returns (ResolvePermissionResponse);
+  // POST /v1/sessions/{id}/steer
+  rpc SteerSession(SteerSessionRequest) returns (QueuedMessageResponse);
+  // POST /v1/sessions/{id}/follow-up
+  rpc QueueFollowUp(QueueFollowUpRequest) returns (QueuedMessageResponse);
+  // POST /v1/hitl/questions/answer
+  rpc AnswerQuestion(AnswerQuestionRequest) returns (DecisionGateRecord);
+  // POST /v1/sessions/{id}/fork
+  rpc ForkSession(ForkSessionRequest) returns (SessionCheckpointRecord);
+  // POST /v1/sessions/{id}/rewind
+  rpc RewindSession(RewindSessionRequest) returns (SessionCheckpointRecord);
+  // POST /v1/memory/query
+  rpc QueryMemory(QueryMemoryRequest) returns (QueryMemoryResponse);
+  // POST /v1/memory/propose
+  rpc ProposeMemory(ProposeMemoryRequest) returns (MemoryProposalRecord);
+  // GET /v1/federation/dispatches
+  rpc ListFederatedDispatches(ListFederatedDispatchesRequest) returns (ListFederatedDispatchesResponse);
 }

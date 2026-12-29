@@ -699,6 +699,89 @@ impl AuthPool {
             .flat_map(|s| s.slot.env.iter().map(move |(k, v)| (s.slot.id.clone(), k.clone(), v.clone())))
             .collect()
     }
+
+    /// Export a secret-free [`AuthPoolCooldownSnapshot`] capturing per-slot
+    /// cooldowns, reset timestamps, usage percentages, and exhaustion counters
+    /// for durable SQLite persistence across daemon restarts.
+    #[must_use]
+    pub fn export_cooldown_snapshot(&self, now_ms: u64) -> AuthPoolCooldownSnapshot {
+        let mut inner = self.inner.lock();
+        let slots = inner
+            .slots
+            .iter_mut()
+            .map(|s| {
+                s.refresh(now_ms);
+                SlotCooldownRecord {
+                    slot_id: s.slot.id.clone(),
+                    provider: s.slot.provider.clone(),
+                    used_pct: s.used_pct,
+                    cooldown_until_ms: s.cooldown_until_ms.filter(|&u| u > now_ms),
+                    reset_at_ms: s.reset_at_ms.filter(|&r| r > now_ms),
+                    exhaustions: s.exhaustions,
+                    total_leases: s.total_leases,
+                }
+            })
+            .collect();
+        AuthPoolCooldownSnapshot { version: 1, captured_at_ms: now_ms, slots }
+    }
+
+    /// Restore persisted cooldown and quota-usage metadata onto matching slots
+    /// already registered in this pool. Unknown slots, unsupported schema versions,
+    /// or slots whose provider changed across restart are ignored; expired
+    /// cooldowns and passed reset windows are cleared automatically via `now_ms`.
+    pub fn restore_cooldown_snapshot(&self, snapshot: &AuthPoolCooldownSnapshot, now_ms: u64) {
+        if snapshot.version != 1 {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        for rec in &snapshot.slots {
+            if let Some(state) = inner.find_mut(&rec.slot_id) {
+                if state.slot.provider != rec.provider {
+                    continue;
+                }
+                if rec.used_pct.is_finite() {
+                    state.used_pct = rec.used_pct.clamp(0.0, 100.0);
+                }
+                state.cooldown_until_ms = rec.cooldown_until_ms.map(|u| u.min(now_ms.saturating_add(MAX_HORIZON_MS)));
+                state.reset_at_ms = rec.reset_at_ms.map(|r| r.min(now_ms.saturating_add(MAX_HORIZON_MS)));
+                state.exhaustions = rec.exhaustions;
+                state.total_leases = rec.total_leases;
+                state.refresh(now_ms);
+            }
+        }
+    }
+}
+
+/// Serializable per-slot cooldown and quota-usage state (strictly zero secrets)
+/// for durable SQLite persistence across daemon restarts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlotCooldownRecord {
+    /// Slot identifier.
+    pub slot_id: String,
+    /// Provider name.
+    pub provider: String,
+    /// Observed usage percentage (`0.0..=100.0`).
+    pub used_pct: f64,
+    /// Cooldown expiration epoch ms, if currently cooling down.
+    pub cooldown_until_ms: Option<u64>,
+    /// Next quota reset epoch ms, if known.
+    pub reset_at_ms: Option<u64>,
+    /// Cumulative exhaustion count.
+    pub exhaustions: u64,
+    /// Cumulative leases granted.
+    pub total_leases: u64,
+}
+
+/// Versioned serializable snapshot of [`AuthPool`] cooldown/usage state.
+/// Contains ZERO credential `env` secrets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuthPoolCooldownSnapshot {
+    /// Schema version (`1`).
+    pub version: u32,
+    /// Snapshot timestamp in epoch ms.
+    pub captured_at_ms: u64,
+    /// Per-slot cooldown and usage records.
+    pub slots: Vec<SlotCooldownRecord>,
 }
 
 #[cfg(test)]
@@ -1062,5 +1145,43 @@ mod tests {
         let l4 = p.acquire_sticky("codex", "sess-live", NOW + 20_000).unwrap();
         p.release(&l4);
         assert_eq!(p.inner.lock().sticky.get("sess-live").map(|(_, exp)| *exp), Some(NOW + 25_000));
+    }
+
+    #[test]
+    fn cooldown_snapshot_persists_across_restart_without_leaking_secrets() {
+        let p1 = pool(PoolStrategy::default(), &["a", "b"]);
+        p1.mark_exhausted("a", &frame_429(120), NOW);
+        p1.record_usage("b", 42.5, Some(NOW + 300_000));
+
+        let snap = p1.export_cooldown_snapshot(NOW);
+        let json = serde_json::to_string(&snap).unwrap();
+        assert!(!json.contains("secret-a"));
+        assert!(!json.contains("secret-b"));
+
+        let decoded: AuthPoolCooldownSnapshot = serde_json::from_str(&json).unwrap();
+        let p2 = pool(PoolStrategy::default(), &["a", "b"]);
+        p2.restore_cooldown_snapshot(&decoded, NOW + 10_000);
+
+        // Slot `a` must still be cooling down on the restarted pool -> `b` is selected.
+        assert_eq!(pick(&p2, NOW + 10_000), "b");
+        let statuses = p2.status(NOW + 10_000);
+        assert!(statuses[0].cooldown_until_ms.is_some());
+        assert_eq!(statuses[0].exhaustions, 1);
+        assert!((statuses[1].used_pct - 42.5).abs() < f64::EPSILON);
+
+        // Restoring after cooldown expiration clears cooldown automatically.
+        let p3 = pool(PoolStrategy::default(), &["a", "b"]);
+        p3.restore_cooldown_snapshot(&decoded, NOW + 200_000);
+        assert_eq!(pick(&p3, NOW + 200_000), "a");
+
+        // Reconfigured slot with a different provider must NOT inherit another provider's cooldown.
+        let reconfigured = AuthPool::new(
+            PoolStrategy::default(),
+            vec![AuthSlot::new("a", "anthropic", "a@example.test", PayerMode::NativeSubscription)],
+        );
+        reconfigured.restore_cooldown_snapshot(&decoded, NOW + 10_000);
+        let st = reconfigured.status(NOW + 10_000);
+        assert!(st[0].cooldown_until_ms.is_none());
+        assert_eq!(st[0].exhaustions, 0);
     }
 }

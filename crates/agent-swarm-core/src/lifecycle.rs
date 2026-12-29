@@ -657,6 +657,7 @@ pub enum LifecycleFamily {
     Process,
     Handoff,
     Binding,
+    Dispatch,
 }
 
 impl fmt::Display for LifecycleFamily {
@@ -671,6 +672,7 @@ impl fmt::Display for LifecycleFamily {
             Self::Process => "process",
             Self::Handoff => "handoff",
             Self::Binding => "binding",
+            Self::Dispatch => "dispatch",
         };
         f.write_str(s)
     }

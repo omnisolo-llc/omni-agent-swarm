@@ -20,7 +20,11 @@ pub mod custom;
 pub mod direct_api;
 pub mod driver;
 pub mod framing;
+pub mod goose;
+pub mod hibernation;
+pub mod observability;
 pub mod opencode;
+pub mod permission_gate_hook;
 pub mod process;
 mod read_policy;
 pub mod redact;
@@ -39,14 +43,26 @@ pub use direct_api::cloudflare_ai_gateway::{
 };
 pub use direct_api::{DirectApiConfig, DirectApiDriver, DirectApiWireApi};
 pub use driver::{
-    AgentHarnessDriver, AllowOncePolicy, AllowReadOnlyAndMcpPolicy, DEFAULT_ENVELOPE_BYTES, ImportedSession,
-    LiveSession, PermissionHook, PermissionOption, PermissionRequest, SessionContext, TurnOutcome,
+    AgentHarnessDriver, AllowOncePolicy, AllowReadOnlyAndMcpPolicy, AsyncPermissionHook, AsyncPermissionHookAdapter,
+    DEFAULT_ENVELOPE_BYTES, FnAsyncPermissionHook, ImportedSession, LiveSession, PermissionDecisionFuture,
+    PermissionHook, PermissionOption, PermissionRequest, SessionContext, TurnOutcome, async_permission_hook,
 };
 pub use framing::{
     DEFAULT_MAX_LINE_BYTES, DEFAULT_MAX_STDERR_LINE_BYTES, FramingError, read_bounded_json_line_into,
     read_bounded_line, read_bounded_line_into, read_bounded_lossy_line, write_bounded_line,
 };
+pub use goose::{GooseConfig, GooseDriver};
+pub use hibernation::{
+    DEFAULT_HIBERNATION_IDLE_TTL_MS, HibernatedSessionRecord, HibernationBlockReason, HibernationCandidate,
+    HibernationDecision, HibernationPolicy, WakeStrategy, build_resume_cli_args, evaluate_hibernation,
+    validate_resume_handle, wake_hibernated_session,
+};
+pub use observability::{
+    AttentionUpdate, CliHookEvent, DualChannelObserver, MAX_OSC_PAYLOAD_BYTES, ObservabilityChannel, Osc7501Event,
+    Osc7501Parser, SessionAttentionState, parse_cli_hook_event, parse_cli_hook_json, parse_osc_7501_payload,
+};
 pub use opencode::OpenCodeDriver;
+pub use permission_gate_hook::{DEFAULT_HITL_TIMEOUT, PermissionGateHook, PermissionGateOutcome};
 pub use process::{ChildIo, ManagedChild, ZombieReaperGuard};
 pub use registry::HarnessRegistry;
 pub use supervisor::{DEFAULT_REPLAY_CAPACITY, ReplaySubscription, SessionSupervisor, SupervisedEvent};

@@ -229,6 +229,16 @@ export type SwarmEventPayload =
   | { type: "agent_thought_chunk"; text: string }
   | { type: "tool_call"; id: string; title: string; status: string; kind?: string; target?: string }
   | { type: "permission_decision"; tool: string; decision: string; tool_call_id?: string }
+  | {
+      type: "permission_requested";
+      request_id: string;
+      tool: string;
+      input_digest: string;
+      ui_nonce: string;
+      command?: string;
+    }
+  | { type: "question_asked"; question_id: string; prompt: string; options: string[] }
+  | { type: "session_steered"; message_id: string; delivery_mode: string }
   | { type: "usage_update"; usage: Usage }
   | { type: "quota_rotated"; from_slot: string; to_slot: string; reason: string }
   | { type: "harness_fallback"; from: HarnessKind; to: HarnessKind; reason: string }

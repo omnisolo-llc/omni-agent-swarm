@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-swarm-py"
-version = "0.3.0"
+version = "0.6.0"
 description = "Async Python client for the agent-swarm orchestration daemon (agent-swarmd)."
 readme = "README.md"
 requires-python = ">=3.10"

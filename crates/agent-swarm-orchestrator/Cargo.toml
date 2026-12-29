@@ -15,13 +15,16 @@ categories.workspace = true
 agent-swarm-client.workspace = true
 agent-swarm-core.workspace = true
 agent-swarm-harnesses.workspace = true
+agent-swarm-memory.workspace = true
 agent-swarm-quota.workspace = true
 agent-swarm-sandbox.workspace = true
+agent-swarm-workflow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 bytes.workspace = true
 parking_lot.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

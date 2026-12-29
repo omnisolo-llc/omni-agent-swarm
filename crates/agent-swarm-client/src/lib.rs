@@ -651,6 +651,217 @@ impl AgentSwarmClient {
         Ok(resp)
     }
 
+    /// Fetch the projected trajectory document for `task_id`.
+    pub async fn get_task_trajectory(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<pb::TrajectoryDocumentResponse, SwarmClientError> {
+        self.call_rpc(rpc_paths::GET_TASK_TRAJECTORY, &pb::GetTaskTrajectoryRequest { task_id: task_id.0.clone() })
+            .await
+    }
+
+    /// Query model tiers (`L1`..`L4`) and utilization via Protobuf RPC.
+    pub async fn get_model_tiers(&self) -> Result<pb::JsonPayloadResponse, SwarmClientError> {
+        self.call_rpc(rpc_paths::GET_MODEL_TIERS, &pb::GetModelTiersRequest {}).await
+    }
+
+    /// Select a model for a tier or workflow role via Protobuf RPC.
+    pub async fn select_model(
+        &self,
+        req: &pb::SelectModelRequest,
+    ) -> Result<pb::JsonPayloadResponse, SwarmClientError> {
+        self.call_rpc(rpc_paths::SELECT_MODEL, req).await
+    }
+
+    /// Plan an Orchestrator Mode workflow pipeline via Protobuf RPC.
+    pub async fn plan_workflow(&self, executor_count: u32) -> Result<pb::JsonPayloadResponse, SwarmClientError> {
+        self.call_rpc(rpc_paths::PLAN_WORKFLOW, &pb::PlanWorkflowRequest { executor_count }).await
+    }
+
+    /// Create a durable multi-agent run.
+    pub async fn create_run(&self, req: &pb::CreateRunRequest) -> Result<pb::RunRecord, SwarmClientError> {
+        self.call_rpc(rpc_paths::CREATE_RUN, req).await
+    }
+
+    /// Validate and enqueue a task DAG into SQLite.
+    pub async fn submit_dag(&self, req: &pb::SubmitDagRequest) -> Result<pb::PlanProgress, SwarmClientError> {
+        self.call_rpc(rpc_paths::SUBMIT_DAG, req).await
+    }
+
+    /// Claim the next ready workflow task.
+    pub async fn claim_task(&self, req: &pb::ClaimTaskRequest) -> Result<pb::ClaimTaskResponse, SwarmClientError> {
+        self.call_rpc(rpc_paths::CLAIM_TASK, req).await
+    }
+
+    /// Complete, fail, or abandon a claimed workflow task.
+    pub async fn update_workflow_task(
+        &self,
+        req: &pb::UpdateWorkflowTaskRequest,
+    ) -> Result<pb::WorkflowTaskRecord, SwarmClientError> {
+        self.call_rpc(rpc_paths::UPDATE_WORKFLOW_TASK, req).await
+    }
+
+    /// Abandon an active dispatch (advancing `FenceToken` into `stop_unknown`).
+    pub async fn abandon_dispatch(
+        &self,
+        req: &pb::AbandonDispatchRequest,
+    ) -> Result<pb::AbandonDispatchResponse, SwarmClientError> {
+        self.call_rpc(rpc_paths::ABANDON_DISPATCH, req).await
+    }
+
+    /// Release a slot (requiring trajectory archival and proven `Destroyed` before worktree delete).
+    pub async fn release_slot(
+        &self,
+        req: &pb::ReleaseSlotRequest,
+    ) -> Result<pb::ReleaseSlotResponse, SwarmClientError> {
+        self.call_rpc(rpc_paths::RELEASE_SLOT, req).await
+    }
+
+    /// Post a message to the teammate mesh board.
+    pub async fn post_message(&self, req: &pb::PostMessageRequest) -> Result<pb::BoardMessage, SwarmClientError> {
+        self.call_rpc(rpc_paths::POST_MESSAGE, req).await
+    }
+
+    /// Read messages from the teammate mesh board.
+    pub async fn read_board(
+        &self,
+        topic: impl Into<String>,
+        limit: u32,
+    ) -> Result<pb::ReadBoardResponse, SwarmClientError> {
+        self.call_rpc(rpc_paths::READ_BOARD, &pb::ReadBoardRequest { topic: topic.into(), limit }).await
+    }
+
+    /// Create a durable human decision gate / question.
+    pub async fn create_decision_gate(
+        &self,
+        req: &pb::CreateDecisionGateRequest,
+    ) -> Result<pb::DecisionGateRecord, SwarmClientError> {
+        self.call_rpc(rpc_paths::CREATE_DECISION_GATE, req).await
+    }
+
+    /// Start a bounded multi-agent deliberation session.
+    pub async fn start_deliberation(
+        &self,
+        req: &pb::StartDeliberationRequest,
+    ) -> Result<pb::DeliberationSnapshotRecord, SwarmClientError> {
+        self.call_rpc(rpc_paths::START_DELIBERATION, req).await
+    }
+
+    /// Submit a DAG proposal to a deliberation session.
+    pub async fn propose_deliberation(
+        &self,
+        req: &pb::ProposeDeliberationRequest,
+    ) -> Result<pb::DeliberationSnapshotRecord, SwarmClientError> {
+        self.call_rpc(rpc_paths::PROPOSE_DELIBERATION, req).await
+    }
+
+    /// Submit a critic verdict on a deliberation session.
+    pub async fn critique_deliberation(
+        &self,
+        req: &pb::CritiqueDeliberationRequest,
+    ) -> Result<pb::DeliberationSnapshotRecord, SwarmClientError> {
+        self.call_rpc(rpc_paths::CRITIQUE_DELIBERATION, req).await
+    }
+
+    /// Materialize an approved deliberation's DAG into the durable SQLite queue.
+    pub async fn execute_deliberation(
+        &self,
+        deliberation_id: impl Into<String>,
+    ) -> Result<pb::DeliberationSnapshotRecord, SwarmClientError> {
+        self.call_rpc(
+            rpc_paths::EXECUTE_DELIBERATION,
+            &pb::ExecuteDeliberationRequest { deliberation_id: deliberation_id.into() },
+        )
+        .await
+    }
+
+    /// List pending async HITL permission requests.
+    pub async fn list_pending_permissions(
+        &self,
+        session_id: Option<String>,
+    ) -> Result<pb::ListPendingPermissionsResponse, SwarmClientError> {
+        self.call_rpc(rpc_paths::LIST_PENDING_PERMISSIONS, &pb::ListPendingPermissionsRequest { session_id }).await
+    }
+
+    /// Resolve a pending async HITL permission request (`HumanUi` approves; `Coordinator` may only deny with reason).
+    pub async fn resolve_permission(
+        &self,
+        req: &pb::ResolvePermissionRequest,
+    ) -> Result<pb::ResolvePermissionResponse, SwarmClientError> {
+        self.call_rpc(rpc_paths::RESOLVE_PERMISSION, req).await
+    }
+
+    /// Queue a mid-turn steering message (`DeliverOnNextStep`) for a live session.
+    pub async fn steer_session(
+        &self,
+        session_id: &SessionId,
+        content: impl Into<String>,
+    ) -> Result<pb::QueuedMessageResponse, SwarmClientError> {
+        self.call_rpc(
+            rpc_paths::STEER_SESSION,
+            &pb::SteerSessionRequest { session_id: session_id.0.clone(), content: content.into() },
+        )
+        .await
+    }
+
+    /// Queue a follow-up message (`DeliverWhenIdle`) for a live session.
+    pub async fn queue_follow_up(
+        &self,
+        session_id: &SessionId,
+        content: impl Into<String>,
+    ) -> Result<pb::QueuedMessageResponse, SwarmClientError> {
+        self.call_rpc(
+            rpc_paths::QUEUE_FOLLOW_UP,
+            &pb::QueueFollowUpRequest { session_id: session_id.0.clone(), content: content.into() },
+        )
+        .await
+    }
+
+    /// Answer an open human question / decision gate.
+    pub async fn answer_question(
+        &self,
+        req: &pb::AnswerQuestionRequest,
+    ) -> Result<pb::DecisionGateRecord, SwarmClientError> {
+        self.call_rpc(rpc_paths::ANSWER_QUESTION, req).await
+    }
+
+    /// Fork a session checkpoint into a child session (enforcing depth cap `<= 4`).
+    pub async fn fork_session(
+        &self,
+        req: &pb::ForkSessionRequest,
+    ) -> Result<pb::SessionCheckpointRecord, SwarmClientError> {
+        self.call_rpc(rpc_paths::FORK_SESSION, req).await
+    }
+
+    /// Rewind a session checkpoint.
+    pub async fn rewind_session(
+        &self,
+        req: &pb::RewindSessionRequest,
+    ) -> Result<pb::SessionCheckpointRecord, SwarmClientError> {
+        self.call_rpc(rpc_paths::REWIND_SESSION, req).await
+    }
+
+    /// Query durable bi-temporal memory.
+    pub async fn query_memory(
+        &self,
+        req: &pb::QueryMemoryRequest,
+    ) -> Result<pb::QueryMemoryResponse, SwarmClientError> {
+        self.call_rpc(rpc_paths::QUERY_MEMORY, req).await
+    }
+
+    /// Propose a secret-scanned durable memory entry.
+    pub async fn propose_memory(
+        &self,
+        req: &pb::ProposeMemoryRequest,
+    ) -> Result<pb::MemoryProposalRecord, SwarmClientError> {
+        self.call_rpc(rpc_paths::PROPOSE_MEMORY, req).await
+    }
+
+    /// List durable federated dispatches.
+    pub async fn list_federated_dispatches(&self) -> Result<pb::ListFederatedDispatchesResponse, SwarmClientError> {
+        self.call_rpc(rpc_paths::LIST_FEDERATED_DISPATCHES, &pb::ListFederatedDispatchesRequest {}).await
+    }
+
     /// Construct a client from standard environment variables (`AGENT_SWARM_ENDPOINT` and
     /// optional `AGENT_SWARM_TOKEN`). Returns `Ok(None)` when `AGENT_SWARM_ENDPOINT` is unset.
     pub fn from_env() -> Result<Option<Self>, SwarmClientError> {
