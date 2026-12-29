@@ -52,6 +52,118 @@ pub const DEFAULT_BLOCKED_DOMAINS: &[&str] = &[
     "localhost",
 ];
 
+/// Built-in per-provider loopback reverse-proxy `(prefix, upstream_base_url)`
+/// pairs used by [`SentinelConfig::with_default_provider_routes`].
+pub const DEFAULT_PROVIDER_ROUTES: &[(&str, &str)] = &[
+    ("/openai", "https://api.openai.com"),
+    ("/anthropic", "https://api.anthropic.com"),
+    ("/gemini", "https://generativelanguage.googleapis.com"),
+];
+
+fn default_true() -> bool {
+    true
+}
+
+/// Per-provider loopback reverse-proxy endpoint on [`SentinelProxy`].
+///
+/// Sandboxed agents send plain HTTP requests to
+/// `http://127.0.0.1:<port><prefix>/...` (for example
+/// `OPENAI_BASE_URL=http://127.0.0.1:<port>/openai/v1`). Sentinel terminates
+/// plain HTTP locally, enforces [`EgressPolicy`], swaps scoped surrogate tokens
+/// for real credentials against the upstream host, opens a real TLS connection
+/// upstream (`https://`), and masks any echoed real credentials on the response
+/// stream — eliminating the TLS `CONNECT` surrogate-swap blind spot without
+/// MITM certificates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderRoute {
+    /// Segment-boundary path prefix on the loopback listener (e.g. `"/openai"`).
+    pub prefix: String,
+    /// Upstream base URL (`https://api.openai.com` or `http://...` in tests).
+    pub upstream_base_url: String,
+    /// Strip `prefix` before forwarding to `upstream_base_url` (default `true`).
+    #[serde(default = "default_true")]
+    pub strip_prefix: bool,
+}
+
+impl ProviderRoute {
+    /// Construct a provider reverse-proxy route that strips `prefix` before forwarding.
+    pub fn new(prefix: impl Into<String>, upstream_base_url: impl Into<String>) -> Self {
+        Self { prefix: prefix.into(), upstream_base_url: upstream_base_url.into(), strip_prefix: true }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CompiledProviderRoute {
+    pub(super) prefix: String,
+    pub(super) tls: bool,
+    pub(super) host: String,
+    pub(super) port: u16,
+    pub(super) base_path: String,
+    pub(super) strip_prefix: bool,
+}
+
+fn compile_provider_route(route: &ProviderRoute) -> Result<CompiledProviderRoute> {
+    let trimmed = route.prefix.trim();
+    if !trimmed.starts_with('/') {
+        return Err(SwarmError::InvalidRequest(format!("provider route prefix `{trimmed}` must start with `/`")));
+    }
+    if trimmed.contains(['?', '#', '\\']) || trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return Err(SwarmError::InvalidRequest(format!("invalid provider route prefix `{trimmed}`")));
+    }
+    let normalized = trimmed.trim_end_matches('/').to_owned();
+    if normalized.is_empty() || normalized.split('/').any(|seg| seg == "..") {
+        return Err(SwarmError::InvalidRequest(format!(
+            "provider route prefix `{trimmed}` must contain a non-empty safe path segment"
+        )));
+    }
+
+    let parsed = url::Url::parse(route.upstream_base_url.trim()).map_err(|e| {
+        SwarmError::InvalidRequest(format!("invalid provider upstream URL `{}`: {e}", route.upstream_base_url))
+    })?;
+    let tls = match parsed.scheme() {
+        "https" => true,
+        "http" => false,
+        other => {
+            return Err(SwarmError::InvalidRequest(format!(
+                "provider upstream URL scheme `{other}` must be http or https"
+            )));
+        }
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(SwarmError::InvalidRequest("provider upstream URL must not contain userinfo".into()));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(SwarmError::InvalidRequest("provider upstream URL must not contain query or fragment".into()));
+    }
+    let raw_host =
+        parsed.host_str().ok_or_else(|| SwarmError::InvalidRequest("provider upstream URL missing host".into()))?;
+    let host = raw_host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(raw_host).to_owned();
+    let port = parsed.port_or_known_default().unwrap_or(if tls { 443 } else { 80 });
+    let base_path = parsed.path().trim_end_matches('/').to_owned();
+
+    Ok(CompiledProviderRoute { prefix: normalized, tls, host, port, base_path, strip_prefix: route.strip_prefix })
+}
+
+fn build_tls_client_config(custom_root_certs_der: &[Vec<u8>]) -> Result<Arc<rustls::ClientConfig>> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for der in custom_root_certs_der {
+        roots
+            .add(rustls_pki_types::CertificateDer::from(der.clone()))
+            .map_err(|e| SwarmError::InvalidRequest(format!("invalid custom TLS root certificate: {e}")))?;
+    }
+    // Explicitly select the workspace's `ring` provider so no global crypto provider
+    // installation is required and no `aws-lc-rs`/CMake dependency is introduced.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| SwarmError::Sandbox(format!("failed to build rustls client config: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_HEADERS: usize = 128;
 const HOP_BY_HOP: &[&str] = &[
@@ -324,6 +436,18 @@ pub struct SentinelConfig {
     /// Whether to allow surrogate replacement inside URL paths/queries (default `false`).
     #[serde(default)]
     pub swap_in_url: bool,
+    /// Per-provider loopback reverse-proxy routes (e.g. `/openai` -> `https://api.openai.com`).
+    #[serde(default)]
+    pub provider_routes: Vec<ProviderRoute>,
+    /// Whether `proxy_auth_tokens` are also required on matched `provider_routes`
+    /// (default `false`, since SDK base-URL clients present scoped surrogate tokens
+    /// in `Authorization` / `x-api-key` rather than `Proxy-Authorization`).
+    #[serde(default)]
+    pub require_proxy_auth_for_provider_routes: bool,
+    /// Additional DER-encoded CA root certificates trusted for upstream TLS
+    /// connections on `provider_routes` (enterprise CAs or hermetic tests).
+    #[serde(default, skip_serializing, skip_deserializing)]
+    pub custom_root_certs_der: Vec<Vec<u8>>,
     /// Networks exempt from the private-address block (tests only; ignored in JSON).
     #[serde(default, skip_deserializing)]
     pub allow_private_for_tests: Vec<Cidr>,
@@ -355,6 +479,9 @@ impl Default for SentinelConfig {
             read_only_hosts: Vec::new(),
             allowed_connect_ports: default_connect_ports(),
             swap_in_url: false,
+            provider_routes: Vec::new(),
+            require_proxy_auth_for_provider_routes: false,
+            custom_root_certs_der: Vec::new(),
             allow_private_for_tests: Vec::new(),
             connect_timeout_ms: 10_000,
             header_timeout_ms: 30_000,
@@ -377,6 +504,9 @@ impl fmt::Debug for SentinelConfig {
             .field("read_only_hosts", &self.read_only_hosts)
             .field("allowed_connect_ports", &self.allowed_connect_ports)
             .field("swap_in_url", &self.swap_in_url)
+            .field("provider_routes", &self.provider_routes)
+            .field("require_proxy_auth_for_provider_routes", &self.require_proxy_auth_for_provider_routes)
+            .field("custom_root_certs_der_count", &self.custom_root_certs_der.len())
             .field("allow_private_for_tests", &self.allow_private_for_tests)
             .field("connect_timeout_ms", &self.connect_timeout_ms)
             .field("header_timeout_ms", &self.header_timeout_ms)
@@ -399,6 +529,30 @@ impl SentinelConfig {
         let surrogate = surrogate.into();
         self.surrogate_scopes.insert(surrogate.clone(), hosts.into_iter().map(Into::into).collect());
         self.surrogates.insert(surrogate, real.into());
+        self
+    }
+
+    /// Add a per-provider loopback reverse-proxy route (e.g. `"/openai"`, `"https://api.openai.com"`).
+    #[must_use]
+    pub fn with_provider_route(mut self, prefix: impl Into<String>, upstream_base_url: impl Into<String>) -> Self {
+        self.provider_routes.push(ProviderRoute::new(prefix, upstream_base_url));
+        self
+    }
+
+    /// Register [`DEFAULT_PROVIDER_ROUTES`] (`/openai`, `/anthropic`, `/gemini`).
+    #[must_use]
+    pub fn with_default_provider_routes(mut self) -> Self {
+        for &(prefix, upstream) in DEFAULT_PROVIDER_ROUTES {
+            self.provider_routes.push(ProviderRoute::new(prefix, upstream));
+        }
+        self
+    }
+
+    /// Trust an additional DER-encoded root CA certificate for upstream TLS
+    /// connections opened by `provider_routes`.
+    #[must_use]
+    pub fn with_custom_root_cert_der(mut self, cert_der: Vec<u8>) -> Self {
+        self.custom_root_certs_der.push(cert_der);
         self
     }
 
@@ -431,6 +585,16 @@ impl SentinelConfig {
         }
         if self.max_connections == 0 {
             return Err(SwarmError::InvalidRequest("max_connections must be > 0".into()));
+        }
+        let mut seen_prefixes = std::collections::BTreeSet::new();
+        for route in &self.provider_routes {
+            let compiled = compile_provider_route(route)?;
+            if !seen_prefixes.insert(compiled.prefix.clone()) {
+                return Err(SwarmError::InvalidRequest(format!(
+                    "duplicate provider route prefix `{}`",
+                    compiled.prefix
+                )));
+            }
         }
         Ok(())
     }
@@ -472,10 +636,14 @@ struct SwapRule {
 
 #[derive(Debug)]
 struct Inner {
+    local_addr: SocketAddr,
     policy: EgressPolicy,
     surrogates: parking_lot::RwLock<Vec<SwapRule>>,
     auth_tokens: parking_lot::RwLock<Vec<String>>,
     auth_enforced: bool,
+    require_proxy_auth_for_provider_routes: bool,
+    provider_routes: Vec<CompiledProviderRoute>,
+    tls_client_config: Arc<rustls::ClientConfig>,
     allowed_connect_ports: Vec<u16>,
     swap_in_url: bool,
     allowlisted: bool,
@@ -507,6 +675,18 @@ impl SentinelHandle {
     /// `http://host:port` URL for `HTTP_PROXY` / `NetworkMode::ProxyOnly`.
     pub fn proxy_url(&self) -> String {
         format!("http://{}", self.local_addr)
+    }
+
+    /// Base URL for a configured provider reverse-proxy prefix (e.g.
+    /// `http://127.0.0.1:<port>/openai`), suitable for `OPENAI_BASE_URL` /
+    /// `ANTHROPIC_BASE_URL`.
+    pub fn provider_base_url(&self, prefix: &str) -> String {
+        let trimmed = prefix.trim().trim_end_matches('/');
+        if trimmed.starts_with('/') {
+            format!("http://{}{}", self.local_addr, trimmed)
+        } else {
+            format!("http://{}/{}", self.local_addr, trimmed)
+        }
     }
 
     /// Snapshot of the proxy counters.
@@ -575,9 +755,17 @@ impl SentinelProxy {
 
     fn serve_listener(cfg: SentinelConfig, listener: TcpListener) -> Result<SentinelHandle> {
         let local_addr = listener.local_addr()?;
+        let mut provider_routes = Vec::with_capacity(cfg.provider_routes.len());
+        for route in &cfg.provider_routes {
+            provider_routes.push(compile_provider_route(route)?);
+        }
+        // Longest prefix first so more specific routes take precedence.
+        provider_routes.sort_by(|a, b| b.prefix.len().cmp(&a.prefix.len()).then(a.prefix.cmp(&b.prefix)));
+        let tls_client_config = build_tls_client_config(&cfg.custom_root_certs_der)?;
         let reals: Vec<Vec<u8>> = cfg.surrogates.values().map(|r| r.as_bytes().to_vec()).collect();
         let auth_enforced = !cfg.proxy_auth_tokens.is_empty();
         let inner = Arc::new(Inner {
+            local_addr,
             policy: cfg.policy(),
             surrogates: parking_lot::RwLock::new(
                 cfg.surrogates
@@ -591,6 +779,9 @@ impl SentinelProxy {
             ),
             auth_tokens: parking_lot::RwLock::new(cfg.proxy_auth_tokens.clone()),
             auth_enforced,
+            require_proxy_auth_for_provider_routes: cfg.require_proxy_auth_for_provider_routes,
+            provider_routes,
+            tls_client_config,
             allowed_connect_ports: cfg.allowed_connect_ports.clone(),
             swap_in_url: cfg.swap_in_url,
             allowlisted: cfg.allowed_hosts.is_some(),

@@ -130,6 +130,21 @@ pub struct ScopeSnapshot {
 /// Alias kept for callers that think of snapshot rows as ledger entries.
 pub type LedgerEntry = ScopeSnapshot;
 
+/// Versioned serializable snapshot of [`UsageLedger`] committed state for
+/// durable SQLite / checkpoint persistence across daemon restarts.
+///
+/// Only committed spend, token counters, task counts, and configured budgets
+/// are persisted; transient in-flight reservations are intentionally NOT
+/// restored across a crash so leaked holds cannot permanently lock a tenant's
+/// budget.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerPersistenceSnapshot {
+    /// Schema version (`1`).
+    pub version: u32,
+    /// Persisted scope rows.
+    pub scopes: Vec<ScopeSnapshot>,
+}
+
 #[derive(Debug, Default, Clone)]
 struct ScopeState {
     budget: Option<u64>,
@@ -261,6 +276,56 @@ impl UsageLedger {
                 tasks: s.tasks,
             })
             .collect()
+    }
+
+    /// Export a durable [`LedgerPersistenceSnapshot`] suitable for JSON / SQLite
+    /// persistence across daemon restarts.
+    #[must_use]
+    pub fn export_persistence_snapshot(&self) -> LedgerPersistenceSnapshot {
+        let scopes = self
+            .snapshot()
+            .into_iter()
+            .map(|mut row| {
+                // Transient in-flight holds are cleared on restart; compute remaining from committed spend.
+                row.reserved_micro_usd = 0;
+                row.remaining_micro_usd = row.budget_micro_usd.map(|b| b.saturating_sub(row.spent_micro_usd));
+                row
+            })
+            .collect();
+        LedgerPersistenceSnapshot { version: 1, scopes }
+    }
+
+    /// Restore committed budgets, spend, tokens, and task counts from a
+    /// persisted [`LedgerPersistenceSnapshot`]. Ignores unsupported schema versions.
+    pub fn restore_persistence_snapshot(&self, snapshot: &LedgerPersistenceSnapshot) {
+        if snapshot.version != 1 {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        inner.scopes.clear();
+        inner.outstanding.clear();
+        for row in &snapshot.scopes {
+            inner.scopes.insert(
+                row.scope.clone(),
+                ScopeState {
+                    budget: row.budget_micro_usd,
+                    reserved: 0,
+                    spent: if row.scope.is_billed() { row.spent_micro_usd } else { 0 },
+                    input_tokens: row.input_tokens,
+                    output_tokens: row.output_tokens,
+                    cached_input_tokens: row.cached_input_tokens,
+                    tasks: row.tasks,
+                },
+            );
+        }
+    }
+
+    /// Construct a fresh [`UsageLedger`] hydrated from a [`LedgerPersistenceSnapshot`].
+    #[must_use]
+    pub fn from_persistence_snapshot(snapshot: &LedgerPersistenceSnapshot) -> Self {
+        let ledger = Self::new();
+        ledger.restore_persistence_snapshot(snapshot);
+        ledger
     }
 }
 
@@ -455,5 +520,32 @@ mod tests {
         assert_eq!(card.cost(&TokenCounts { input_tokens: 0, output_tokens: 0, cached_input_tokens: 0 }), 0);
         // Cached exceeding input clamps cleanly without underflow.
         assert_eq!(card.cost(&TokenCounts { input_tokens: 100, output_tokens: 0, cached_input_tokens: 500 }), 30);
+    }
+
+    #[test]
+    fn persistence_snapshot_round_trips_committed_state_and_drops_crashed_holds() {
+        let ledger = UsageLedger::new();
+        let s = BudgetScope::new("tenant-persist", PayerMode::ManagedApi);
+        ledger.set_budget(s.clone(), 5_000);
+        let r1 = ledger.reserve(&s, 1_200).unwrap();
+        ledger.commit(r1, &usage(900));
+        // Uncommitted in-flight hold simulating a crash before settlement.
+        let _leaked = ledger.reserve(&s, 2_000).unwrap();
+
+        let snap = ledger.export_persistence_snapshot();
+        let json = serde_json::to_string(&snap).unwrap();
+        let decoded: LedgerPersistenceSnapshot = serde_json::from_str(&json).unwrap();
+
+        let restored = UsageLedger::from_persistence_snapshot(&decoded);
+        assert_eq!(restored.remaining(&s), Some(4_100));
+        let row = snap_row(&restored, &s);
+        assert_eq!(row.spent_micro_usd, 900);
+        assert_eq!(row.reserved_micro_usd, 0);
+        assert_eq!(row.tasks, 1);
+        assert_eq!(row.input_tokens, 100);
+    }
+
+    fn snap_row(l: &UsageLedger, scope: &BudgetScope) -> ScopeSnapshot {
+        l.snapshot().into_iter().find(|s| &s.scope == scope).unwrap()
     }
 }
