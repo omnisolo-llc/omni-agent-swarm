@@ -15,14 +15,14 @@ const MAX_SYMLINK_HOPS: usize = 40;
 
 /// Send `signal` to an entire POSIX process group (`killpg`).
 ///
-/// Refuses invalid `pgid <= 0` so callers can never accidentally signal their
-/// own process group or PID 1.
+/// Refuses invalid `pgid <= 1` so callers can never accidentally signal their
+/// own process group (`0`), all processes (`-1`), or PID 1 (`1`).
 #[cfg(unix)]
 pub fn signal_process_group(pgid: i32, signal: i32) -> io::Result<()> {
-    if pgid <= 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "pgid must be positive"));
+    if pgid <= 1 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "pgid must be > 1"));
     }
-    // SAFETY: `pgid > 0` targets a specific process group via POSIX `killpg`.
+    // SAFETY: `pgid > 1` targets a specific non-init process group via POSIX `killpg`.
     let rc = unsafe { libc::killpg(pgid, signal) };
     if rc == 0 {
         Ok(())
@@ -40,15 +40,18 @@ pub fn signal_process_group(_pgid: i32, _signal: i32) -> io::Result<()> {
 
 /// Non-blocking reap of exited child processes in process group `pgid` via
 /// `waitpid(-pgid, _, WNOHANG)`. Returns the count of reaped children.
+///
+/// Refuses `pgid <= 1` so callers can never wait on arbitrary children (`-1`)
+/// or PID 1's process group.
 #[cfg(unix)]
 pub fn reap_process_group_zombies(pgid: i32) -> usize {
-    if pgid <= 0 {
+    if pgid <= 1 {
         return 0;
     }
     let mut reaped = 0usize;
     loop {
         let mut status: libc::c_int = 0;
-        // SAFETY: `pgid > 0`, non-blocking `WNOHANG` wait on our process group children.
+        // SAFETY: `pgid > 1`, non-blocking `WNOHANG` wait on our process group children.
         let pid = unsafe { libc::waitpid(-pgid, &mut status, libc::WNOHANG) };
         if pid > 0 {
             reaped += 1;
@@ -547,5 +550,15 @@ mod tests {
         assert!(host_matches_allowlist("auth.svc.internal", &allow));
         assert!(!host_matches_allowlist("svc.internal", &allow));
         assert!(!host_matches_allowlist("evil.example.test", &allow));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_group_helpers_reject_pgid_le_one() {
+        for bad_pgid in [i32::MIN, -1, 0, 1] {
+            let err = signal_process_group(bad_pgid, libc::SIGTERM).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "pgid={bad_pgid}");
+            assert_eq!(reap_process_group_zombies(bad_pgid), 0, "pgid={bad_pgid}");
+        }
     }
 }

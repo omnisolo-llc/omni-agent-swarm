@@ -22,7 +22,7 @@ use agent_swarm_core::{Result, SwarmError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,7 +45,10 @@ pub const DEFAULT_BLOCKED_DOMAINS: &[&str] = &[
     "*-service-router",
     "metadata",
     "metadata.internal",
+    "metadata.google.internal",
+    "metadata.goog",
     "instance-data",
+    "instance-data.ec2.internal",
     "localhost",
 ];
 
@@ -121,78 +124,13 @@ impl<'de> Deserialize<'de> for Cidr {
     }
 }
 
-fn v4_forbidden(ip: Ipv4Addr) -> Option<&'static str> {
-    let o = ip.octets();
-    match o {
-        [0, ..] => Some("this-network range 0.0.0.0/8"),
-        [10, ..] => Some("private range 10.0.0.0/8"),
-        [100, b, ..] if (b & 0xC0) == 64 => Some("carrier-grade NAT range 100.64.0.0/10"),
-        [127, ..] => Some("loopback range 127.0.0.0/8"),
-        [169, 254, ..] => Some("link-local / instance-metadata range 169.254.0.0/16"),
-        [172, b, ..] if (b & 0xF0) == 16 => Some("private range 172.16.0.0/12"),
-        [192, 168, ..] => Some("private range 192.168.0.0/16"),
-        [192, 0, 0, _] => Some("protocol-assignment range 192.0.0.0/24"),
-        [198, b, ..] if (b & 0xFE) == 18 => Some("benchmarking range 198.18.0.0/15"),
-        [a, ..] if a >= 224 => Some("multicast / reserved range"),
-        _ => None,
-    }
-}
-
-fn v6_forbidden(ip: Ipv6Addr) -> Option<&'static str> {
-    let seg = ip.segments();
-    if ip.is_unspecified() {
-        return Some("unspecified address ::");
-    }
-    if ip.is_loopback() {
-        return Some("loopback address ::1");
-    }
-    if (seg[0] & 0xFE00) == 0xFC00 {
-        return Some("unique-local range fc00::/7");
-    }
-    if (seg[0] & 0xFFC0) == 0xFE80 {
-        return Some("link-local range fe80::/10");
-    }
-    if (seg[0] & 0xFFC0) == 0xFEC0 {
-        return Some("site-local range fec0::/10");
-    }
-    if (seg[0] & 0xFF00) == 0xFF00 {
-        return Some("multicast range ff00::/8");
-    }
-    // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215).
-    if seg[0] == 0x64 && seg[1] == 0xFF9B && seg[2] == 1 {
-        return Some("local-use NAT64 range 64:ff9b:1::/48");
-    }
-    // Teredo 2001::/32 and documentation 2001:db8::/32.
-    if seg[0] == 0x2001 && seg[1] == 0 {
-        return Some("Teredo range 2001::/32");
-    }
-    if seg[0] == 0x2001 && seg[1] == 0x0DB8 {
-        return Some("documentation range 2001:db8::/32");
-    }
-    // Discard-only 100::/64 (RFC 6666).
-    if seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 {
-        return Some("discard-only range 100::/64");
-    }
-    let embedded = |hi: u16, lo: u16| Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
-    // NAT64 well-known prefix 64:ff9b::/96 and IPv4-compatible ::/96.
-    if (seg[0] == 0x64 && seg[1] == 0xFF9B && seg[2..6].iter().all(|s| *s == 0)) || seg[..6].iter().all(|s| *s == 0) {
-        return v4_forbidden(embedded(seg[6], seg[7])).map(|_| "IPv6-embedded forbidden IPv4 address");
-    }
-    // 6to4 2002::/16 embeds an IPv4 address in bits 16..48.
-    if seg[0] == 0x2002 {
-        return v4_forbidden(embedded(seg[1], seg[2])).map(|_| "6to4-embedded forbidden IPv4 address");
-    }
-    None
-}
-
 /// Why `ip` is never a legitimate egress target, or `None` when it is public.
 ///
-/// IPv4-mapped IPv6 addresses are classified by their IPv4 address.
+/// IPv4-mapped IPv6 addresses are canonicalized via [`IpAddr::to_canonical`]
+/// and classified by the shared [`agent_swarm_core::forbidden_public_ip_reason`]
+/// SSRF policy.
 pub fn forbidden_ip_reason(ip: IpAddr) -> Option<&'static str> {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => v4_forbidden(v4),
-        IpAddr::V6(v6) => v6_forbidden(v6),
-    }
+    agent_swarm_core::forbidden_public_ip_reason(ip)
 }
 
 // ---------------------------------------------------------------------------
@@ -297,6 +235,9 @@ impl EgressPolicy {
         }
         if let Ok(ip) = h.parse::<IpAddr>() {
             self.check_ip(ip)?;
+        }
+        if agent_swarm_core::is_forbidden_metadata_host(&h) {
+            return Err(SwarmError::EgressBlocked(format!("host `{h}` is a forbidden cloud metadata hostname")));
         }
         if let Some(d) = self.blocked_domains.iter().find(|d| domain_matches(&h, d)) {
             return Err(SwarmError::EgressBlocked(format!("host `{h}` matches blocked domain `{d}`")));

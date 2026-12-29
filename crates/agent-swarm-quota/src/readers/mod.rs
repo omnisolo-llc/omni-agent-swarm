@@ -15,8 +15,11 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
+use zeroize::{Zeroize, Zeroizing};
 
-pub use claude::{extract_claude_cached_quota, parse_claude_transcript_quota, read_claude_quota};
+pub use claude::{
+    extract_claude_cached_quota, parse_claude_transcript_quota, read_claude_quota, read_claude_quota_with_cached_json,
+};
 pub use codex::{parse_codex_rate_limits_json, read_codex_quota};
 pub use summary_models::{
     group_matches_model, normalize_quota_window_label, parse_agy_usage_json, parse_summary_and_models_quota,
@@ -202,6 +205,52 @@ pub(crate) fn read_safe_regular_file_string(path: &Path, max_bytes: u64) -> Opti
         return None;
     }
     Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) fn read_safe_regular_file_zeroizing(path: &Path, max_bytes: u64) -> Option<Zeroizing<String>> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o002 != 0 {
+            return None;
+        }
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    Read::by_ref(&mut file).take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    if (bytes.len() as u64) > max_bytes {
+        return None;
+    }
+    let raw = std::mem::take(&mut *bytes);
+    let text = match String::from_utf8(raw) {
+        Ok(s) => s,
+        Err(err) => {
+            let mut bad = err.into_bytes();
+            let lossy = String::from_utf8_lossy(&bad).into_owned();
+            bad.zeroize();
+            lossy
+        }
+    };
+    Some(Zeroizing::new(text))
+}
+
+pub(crate) fn inspect_safe_json_zeroizing<T>(path: &Path, f: impl FnOnce(&Value) -> T) -> Option<T> {
+    let text = read_safe_regular_file_zeroizing(path, MAX_LOCAL_QUOTA_FILE_BYTES)?;
+    let mut val = serde_json::from_str::<Value>(&text).ok()?;
+    let out = f(&val);
+    crate::oauth_profiles::zeroize_json_value(&mut val);
+    Some(out)
 }
 
 pub(crate) fn read_safe_json_value(path: &Path) -> Option<Value> {

@@ -63,25 +63,78 @@ impl std::fmt::Debug for MemoryStore {
     }
 }
 
+#[cfg(unix)]
+fn enforce_file_mode_0600(path: &Path, allow_missing: bool) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).custom_flags(libc::O_NOFOLLOW);
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(SwarmError::Io(err)),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(SwarmError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("SQLite path `{}` must be a regular non-symlink file", path.display()),
+        )));
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+/// Create/open a SQLite database file atomically with `0600` permissions on Unix
+/// (refusing symlinks via `O_NOFOLLOW`) and propagate any permission errors on
+/// the database file and its `-wal`/`-shm` sidecars.
+pub(crate) fn open_sqlite_file_0600<T>(
+    path: &Path,
+    init: impl FnOnce(Connection) -> Result<T>,
+    map_err: impl Fn(rusqlite::Error) -> SwarmError,
+) -> Result<T> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        agent_swarm_sandbox::create_dir_mode_0700(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(SwarmError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("SQLite path `{}` must be a regular non-symlink file", path.display()),
+            )));
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        // Refuse pre-existing symlinked or non-regular sidecars BEFORE SQLite opens them.
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            enforce_file_mode_0600(Path::new(&sidecar), true)?;
+        }
+    }
+    let out = init(Connection::open(path).map_err(map_err)?)?;
+    #[cfg(unix)]
+    {
+        enforce_file_mode_0600(path, false)?;
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            enforce_file_mode_0600(Path::new(&sidecar), true)?;
+        }
+    }
+    Ok(out)
+}
+
 impl MemoryStore {
     /// Open or create a persistent SQLite memory store at `path` (`0700`/`0600` on Unix).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            agent_swarm_sandbox::create_dir_mode_0700(parent)?;
-        }
-        let store = Self::init(Connection::open(path).map_err(map_sql_err)?, SecretGuard::new())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-            for suffix in ["-wal", "-shm"] {
-                let mut sidecar = path.as_os_str().to_os_string();
-                sidecar.push(suffix);
-                let _ = std::fs::set_permissions(sidecar, std::fs::Permissions::from_mode(0o600));
-            }
-        }
-        Ok(store)
+        open_sqlite_file_0600(path.as_ref(), |conn| Self::init(conn, SecretGuard::new()), map_sql_err)
     }
 
     /// Open an isolated in-memory SQLite memory store.
