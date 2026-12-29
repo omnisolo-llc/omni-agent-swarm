@@ -47,10 +47,65 @@ pub enum SocketTakeoverOutcome {
 mod unix_takeover {
     use super::*;
     use crate::protocol::{CMD_PING, RESP_OK, read_raw_frame, write_raw_frame};
+    use std::fs::OpenOptions;
     use std::io::ErrorKind;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::UnixListener as StdUnixListener;
     use tokio::net::{UnixListener, UnixStream};
+
+    struct TempSocketGuard {
+        path: Option<PathBuf>,
+    }
+
+    impl TempSocketGuard {
+        fn new(path: PathBuf) -> Self {
+            Self { path: Some(path) }
+        }
+
+        fn disarm(&mut self) {
+            self.path = None;
+        }
+    }
+
+    impl Drop for TempSocketGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.path.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    struct TakeoverFileLock {
+        _file: std::fs::File,
+    }
+
+    impl TakeoverFileLock {
+        async fn acquire(parent: &Path, target: &Path) -> PtyResult<Self> {
+            let name =
+                target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "socket".to_owned());
+            // Leading `.t` (not `.p`) avoids colliding with temporary `.p<hex>` sockets.
+            let lock_path = parent.join(format!(".takeover-{name}.lock"));
+            let file = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+                let f = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&lock_path)?;
+                let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600));
+                loop {
+                    let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+                    if rc == 0 {
+                        return Ok(f);
+                    }
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            })
+            .await
+            .map_err(|e| PtyError::Protocol(format!("takeover lock task failed: {e}")))??;
+            Ok(Self { _file: file })
+        }
+    }
 
     /// Owned Tokio Unix listener with inode-guarded cleanup on [`Drop`].
     #[derive(Debug)]
@@ -121,11 +176,24 @@ mod unix_takeover {
     }
 
     /// Execute the atomic `.p<hex>` -> `link(2)` -> liveness probe -> `rename(2)`
-    /// socket ownership protocol.
+    /// socket ownership protocol using a connect-only liveness probe.
     pub async fn atomic_socket_takeover(
         target: &Path,
         probe_timeout: Duration,
         mode: TakeoverMode,
+    ) -> PtyResult<OwnedUnixListener> {
+        atomic_socket_takeover_with_probe(target, probe_timeout, mode, false).await
+    }
+
+    /// Execute the atomic `.p<hex>` -> `link(2)` -> liveness probe -> `rename(2)`
+    /// socket ownership protocol with configurable protocol-level `CMD_PING`
+    /// verification (`verify_ping = true` detects hung/deadlocked peers that no
+    /// longer accept or answer frames).
+    pub async fn atomic_socket_takeover_with_probe(
+        target: &Path,
+        probe_timeout: Duration,
+        mode: TakeoverMode,
+        verify_ping: bool,
     ) -> PtyResult<OwnedUnixListener> {
         let parent = target
             .parent()
@@ -138,7 +206,8 @@ mod unix_takeover {
 
         // Step 1: bind a fresh temporary socket at `.p<hex>` (mode 0600).
         let std_listener = StdUnixListener::bind(&temp_path)?;
-        let _ = std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600));
+        let mut temp_guard = TempSocketGuard::new(temp_path.clone());
+        std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600))?;
         std_listener.set_nonblocking(true)?;
         let meta = std::fs::symlink_metadata(&temp_path)?;
         let bound_dev = meta.dev();
@@ -147,28 +216,38 @@ mod unix_takeover {
         // Step 2: attempt atomic exclusive `link(2)` from `.p<hex>` -> target.
         let outcome = match std::fs::hard_link(&temp_path, target) {
             Ok(()) => {
-                // Target now references our bound socket inode; unlink the temp alias.
-                let _ = std::fs::remove_file(&temp_path);
+                // Target now references our bound socket inode; TempSocketGuard unlinks `.p<hex>`.
                 SocketTakeoverOutcome::FreshExclusive
             }
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                // Step 3: liveness probe on existing target.
-                let alive = probe_socket_alive(target, probe_timeout, false).await;
-                if alive && mode == TakeoverMode::ClaimIfDead {
-                    let _ = std::fs::remove_file(&temp_path);
-                    return Err(PtyError::SocketAlreadyAlive(target.display().to_string()));
+                // Serialize concurrent stale-socket takeovers so at most one racer
+                // replaces a dead socket under `ClaimIfDead` with zero unlink window.
+                let _lock = TakeoverFileLock::acquire(parent, target).await?;
+                match std::fs::hard_link(&temp_path, target) {
+                    Ok(()) => SocketTakeoverOutcome::FreshExclusive,
+                    Err(retry_err) if retry_err.kind() == ErrorKind::AlreadyExists => {
+                        // Refuse to clobber non-socket files or symlinks via rename(2).
+                        let existing_meta = std::fs::symlink_metadata(target)?;
+                        if !existing_meta.file_type().is_socket() {
+                            return Err(PtyError::Protocol(format!(
+                                "refusing socket takeover: `{}` exists and is not a Unix domain socket",
+                                target.display()
+                            )));
+                        }
+                        // Step 3: liveness probe on existing target under exclusive lock.
+                        let alive = probe_socket_alive(target, probe_timeout, verify_ping).await;
+                        if alive && mode == TakeoverMode::ClaimIfDead {
+                            return Err(PtyError::SocketAlreadyAlive(target.display().to_string()));
+                        }
+                        // Step 4: single atomic `rename(2)` (zero window where `target` is absent).
+                        std::fs::rename(&temp_path, target)?;
+                        temp_guard.disarm();
+                        if alive { SocketTakeoverOutcome::ReplacedLive } else { SocketTakeoverOutcome::ReplacedStale }
+                    }
+                    Err(retry_err) => return Err(PtyError::Io(retry_err)),
                 }
-                // Step 4: single atomic `rename(2)` (zero window where `target` is absent).
-                if let Err(rename_err) = std::fs::rename(&temp_path, target) {
-                    let _ = std::fs::remove_file(&temp_path);
-                    return Err(PtyError::Io(rename_err));
-                }
-                if alive { SocketTakeoverOutcome::ReplacedLive } else { SocketTakeoverOutcome::ReplacedStale }
             }
-            Err(err) => {
-                let _ = std::fs::remove_file(&temp_path);
-                return Err(PtyError::Io(err));
-            }
+            Err(err) => return Err(PtyError::Io(err)),
         };
 
         let listener = UnixListener::from_std(std_listener)?;
@@ -211,9 +290,22 @@ mod non_unix_takeover {
     ) -> PtyResult<OwnedUnixListener> {
         Err(PtyError::UnsupportedPlatform("atomic Unix domain socket takeover requires a Unix target"))
     }
+
+    pub async fn atomic_socket_takeover_with_probe(
+        _target: &Path,
+        _probe_timeout: Duration,
+        _mode: TakeoverMode,
+        _verify_ping: bool,
+    ) -> PtyResult<OwnedUnixListener> {
+        Err(PtyError::UnsupportedPlatform("atomic Unix domain socket takeover requires a Unix target"))
+    }
 }
 
 #[cfg(not(unix))]
-pub use non_unix_takeover::{OwnedUnixListener, atomic_socket_takeover, probe_socket_alive};
+pub use non_unix_takeover::{
+    OwnedUnixListener, atomic_socket_takeover, atomic_socket_takeover_with_probe, probe_socket_alive,
+};
 #[cfg(unix)]
-pub use unix_takeover::{OwnedUnixListener, atomic_socket_takeover, probe_socket_alive};
+pub use unix_takeover::{
+    OwnedUnixListener, atomic_socket_takeover, atomic_socket_takeover_with_probe, probe_socket_alive,
+};

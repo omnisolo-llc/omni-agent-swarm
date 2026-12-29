@@ -316,13 +316,38 @@ impl Inner {
             .map_err(|e| SwarmError::Sandbox(format!("upstream TLS handshake for `{host}` failed: {e}")))
     }
 
+    fn is_self_authority(&self, host: &str, port: u16) -> bool {
+        if port != self.local_addr.port() {
+            return false;
+        }
+        let norm = normalize_host(host);
+        if let Ok(ip) = norm.parse::<IpAddr>() {
+            let local_ip = self.local_addr.ip().to_canonical();
+            let req_ip = ip.to_canonical();
+            return req_ip == local_ip || (local_ip.is_unspecified() && req_ip.is_loopback());
+        }
+        norm == "localhost" && (self.local_addr.ip().is_loopback() || self.local_addr.ip().is_unspecified())
+    }
+
     fn match_provider_route(&self, target: &str) -> Result<Option<(&CompiledProviderRoute, String)>> {
-        if self.provider_routes.is_empty() || !target.starts_with('/') {
+        if self.provider_routes.is_empty() {
             return Ok(None);
         }
-        let (raw_path, raw_query) = match target.split_once('?') {
+        let owned_origin: String;
+        let origin_target: &str = if target.starts_with('/') {
+            target
+        } else if let Ok((host, port, path)) = split_http_url(target) {
+            if !self.is_self_authority(&host, port) {
+                return Ok(None);
+            }
+            owned_origin = path;
+            &owned_origin
+        } else {
+            return Ok(None);
+        };
+        let (raw_path, raw_query) = match origin_target.split_once('?') {
             Some((p, q)) => (p, Some(q)),
-            None => (target, None),
+            None => (origin_target, None),
         };
         let matched = self.provider_routes.iter().find(|r| {
             raw_path == r.prefix
@@ -331,12 +356,7 @@ impl Inner {
         let Some(route) = matched else {
             return Ok(None);
         };
-        if raw_path.contains('\\') || raw_path.bytes().any(|b| b.is_ascii_control()) {
-            return Err(SwarmError::InvalidRequest("invalid characters in provider route path".into()));
-        }
-        if raw_path.split('/').any(|seg| seg == "..") {
-            return Err(SwarmError::InvalidRequest("path traversal (`..`) is forbidden on provider routes".into()));
-        }
+        validate_provider_route_path(raw_path)?;
         let suffix = if route.strip_prefix { &raw_path[route.prefix.len()..] } else { raw_path };
         if suffix.starts_with("//") {
             return Err(SwarmError::InvalidRequest("scheme-relative path is forbidden on provider routes".into()));
@@ -388,6 +408,54 @@ impl Inner {
             }
         }
     }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Fail-closed validation for reverse-proxy provider route paths: rejects raw
+/// or percent-encoded traversal (`..`, `%2e%2e`), encoded path separators
+/// (`%2f`, `%5c`), backslashes, malformed `%` escapes, and control bytes.
+fn validate_provider_route_path(raw_path: &str) -> Result<()> {
+    if raw_path.contains('\\') || raw_path.bytes().any(|b| b.is_ascii_control()) {
+        return Err(SwarmError::InvalidRequest("invalid characters in provider route path".into()));
+    }
+    for segment in raw_path.split('/') {
+        let bytes = segment.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                if i + 2 >= bytes.len() {
+                    return Err(SwarmError::InvalidRequest("malformed percent-encoding in provider route path".into()));
+                }
+                let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) else {
+                    return Err(SwarmError::InvalidRequest("malformed percent-encoding in provider route path".into()));
+                };
+                let b = (hi << 4) | lo;
+                if b == b'/' || b == b'\\' || b.is_ascii_control() {
+                    return Err(SwarmError::InvalidRequest(
+                        "encoded path separator or control byte is forbidden on provider routes".into(),
+                    ));
+                }
+                decoded.push(b);
+                i += 3;
+            } else {
+                decoded.push(bytes[i]);
+                i += 1;
+            }
+        }
+        if decoded.as_slice() == b".." {
+            return Err(SwarmError::InvalidRequest("path traversal (`..`) is forbidden on provider routes".into()));
+        }
+    }
+    Ok(())
 }
 
 fn error_status(e: &SwarmError) -> u16 {
@@ -461,6 +529,7 @@ async fn pump_idle<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     r: &mut R,
     w: &mut W,
     idle: std::time::Duration,
+    shutdown_on_eof: bool,
 ) -> std::io::Result<()> {
     let mut buf = [0u8; 16 * 1024];
     loop {
@@ -470,10 +539,19 @@ async fn pump_idle<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             Err(_) => return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "idle timeout")),
         };
         if n == 0 {
-            let _ = w.shutdown().await;
+            if shutdown_on_eof {
+                let _ = w.shutdown().await;
+            } else {
+                let _ = w.flush().await;
+            }
             return Ok(());
         }
-        match tokio::time::timeout(idle, w.write_all(&buf[..n])).await {
+        match tokio::time::timeout(idle, async {
+            w.write_all(&buf[..n]).await?;
+            w.flush().await
+        })
+        .await
+        {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(e),
             Err(_) => return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "write timeout")),
@@ -569,7 +647,7 @@ async fn tunnel(inner: &Inner, client: &mut TcpStream, req: &Request, rest: Vec<
         let (mut cr, mut cw) = client.split();
         let (mut ur, mut uw) = upstream.split();
         let idle = inner.idle_timeout;
-        let _ = tokio::join!(pump_idle(&mut cr, &mut uw, idle), pump_idle(&mut ur, &mut cw, idle));
+        let _ = tokio::join!(pump_idle(&mut cr, &mut uw, idle, true), pump_idle(&mut ur, &mut cw, idle, true));
         Ok::<_, std::io::Error>(())
     };
     match tokio::time::timeout(inner.max_tunnel_duration, established).await {
@@ -584,11 +662,10 @@ async fn tunnel(inner: &Inner, client: &mut TcpStream, req: &Request, rest: Vec<
 async fn forward(inner: &Inner, client: TcpStream, req: Request, rest: Vec<u8>) -> Outcome {
     let prepared = async {
         validate_framing_headers(&req.headers)?;
-        let absolute_form = !req.target.starts_with('/');
-        let (use_tls, host, port, path, rewrite_host) = if !absolute_form {
+        let (use_tls, host, port, path, rewrite_host) =
             if let Some((route, rewritten_path)) = inner.match_provider_route(&req.target)? {
                 (route.tls, route.host.clone(), route.port, rewritten_path, true)
-            } else {
+            } else if req.target.starts_with('/') {
                 let mut host_hdrs = req
                     .headers
                     .iter()
@@ -602,11 +679,10 @@ async fn forward(inner: &Inner, client: TcpStream, req: Request, rest: Vec<u8>) 
                 }
                 let (h, p) = split_authority(host_hdr.trim(), Some(80))?;
                 (false, h, p, req.target.clone(), false)
-            }
-        } else {
-            let (h, p, path) = split_http_url(&req.target)?;
-            (false, h, p, path, true)
-        };
+            } else {
+                let (h, p, path) = split_http_url(&req.target)?;
+                (false, h, p, path, true)
+            };
         inner.policy.check_method(&host, &req.method).map_err(|e| inner.block(e))?;
         let addrs = inner.resolve_checked(&host, port).await?;
         let norm = normalize_host(&host);
@@ -661,6 +737,7 @@ async fn forward(inner: &Inner, client: TcpStream, req: Request, rest: Vec<u8>) 
         let tcp = inner.connect(&addrs).await?;
         Ok::<_, SwarmError>((use_tls, host, tcp, out))
     };
+    let is_head = req.method.eq_ignore_ascii_case("HEAD");
     let (use_tls, host, tcp, out) = match prepared.await {
         Ok(v) => v,
         Err(e) => return Err((Some(client), e)),
@@ -670,13 +747,20 @@ async fn forward(inner: &Inner, client: TcpStream, req: Request, rest: Vec<u8>) 
             Ok(s) => s,
             Err(e) => return Err((Some(client), e)),
         };
-        relay_upstream(inner, client, tls_stream, out, rest).await
+        relay_upstream(inner, client, tls_stream, out, rest, is_head).await
     } else {
-        relay_upstream(inner, client, tcp, out, rest).await
+        relay_upstream(inner, client, tcp, out, rest, is_head).await
     }
 }
 
-async fn relay_upstream<U>(inner: &Inner, client: TcpStream, upstream: U, out: Vec<u8>, rest: Vec<u8>) -> Outcome
+async fn relay_upstream<U>(
+    inner: &Inner,
+    client: TcpStream,
+    upstream: U,
+    out: Vec<u8>,
+    rest: Vec<u8>,
+    is_head: bool,
+) -> Outcome
 where
     U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -709,10 +793,13 @@ where
         }
     }
     let idle = inner.idle_timeout;
+    // Do NOT send TLS `close_notify` / TCP FIN to upstream when client half-closes its write half;
+    // HTTP framing terminates the request while upstream may still be generating the response.
     let body_pump = tokio::spawn(async move {
-        let _ = pump_idle(&mut cr, &mut uw, idle).await;
+        let _ = pump_idle(&mut cr, &mut uw, idle, false).await;
     });
-    let relayed = tokio::time::timeout(inner.max_tunnel_duration, relay_response(inner, &mut ur, &mut cw)).await;
+    let relayed =
+        tokio::time::timeout(inner.max_tunnel_duration, relay_response(inner, &mut ur, &mut cw, is_head)).await;
     body_pump.abort();
     let result = match relayed {
         Ok(Ok(())) => Ok(()),
@@ -800,19 +887,34 @@ async fn relay_dechunked_masked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     .await
                     .map_err(|_| RelayError::Midstream(SwarmError::Timeout(idle.as_millis() as u64)))?
                     .map_err(mid)?;
+                client.flush().await.map_err(mid)?;
             }
         }
-        // Consume trailing CRLF after chunk payload.
-        let _ = read_crlf_line(up, &mut buf, idle).await?;
+        // Consume trailing CRLF after chunk payload and fail closed on framing garbage.
+        let trail = read_crlf_line(up, &mut buf, idle).await?;
+        if !trail.is_empty() {
+            return Err(RelayError::Midstream(SwarmError::Protocol("malformed chunk terminator".into())));
+        }
     }
     let tail = masker.finish();
     if !tail.is_empty() {
-        client.write_all(&tail).await.map_err(mid)?;
+        tokio::time::timeout(idle, client.write_all(&tail))
+            .await
+            .map_err(|_| RelayError::Midstream(SwarmError::Timeout(idle.as_millis() as u64)))?
+            .map_err(mid)?;
     }
-    client.flush().await.map_err(mid)
+    tokio::time::timeout(idle, client.flush())
+        .await
+        .map_err(|_| RelayError::Midstream(SwarmError::Timeout(idle.as_millis() as u64)))?
+        .map_err(mid)
 }
 
-async fn relay_response<R, W>(inner: &Inner, up: &mut R, client: &mut W) -> std::result::Result<(), RelayError>
+async fn relay_response<R, W>(
+    inner: &Inner,
+    up: &mut R,
+    client: &mut W,
+    is_head: bool,
+) -> std::result::Result<(), RelayError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -820,7 +922,7 @@ where
     let mut leftover = Vec::new();
     let reals = Arc::clone(&inner.reals.read());
     let masking_active = !reals.is_empty();
-    let (body_start, dechunk) = loop {
+    let (body_start, dechunk, no_body) = loop {
         let (head, rest) = tokio::time::timeout(inner.header_timeout, read_head(up, leftover))
             .await
             .map_err(|_| {
@@ -839,8 +941,9 @@ where
         let headers: Vec<(String, Vec<u8>)> =
             resp.headers.iter().map(|h| (h.name.to_owned(), h.value.to_vec())).collect();
         let extra = connection_tokens(&headers);
+        let no_body = is_head || code == 204 || code == 304;
         let chunked = has_chunked_te(&headers);
-        let dechunk = masking_active && chunked;
+        let dechunk = masking_active && chunked && !no_body;
         let mut out = format!("HTTP/1.1 {code} {}\r\n", resp.reason.unwrap_or("")).into_bytes();
         for (name, value) in &headers {
             if is_hop(name, &extra) {
@@ -869,8 +972,12 @@ where
             leftover = rest;
             continue;
         }
-        break (rest, dechunk);
+        break (rest, dechunk, no_body);
     };
+    if no_body {
+        client.flush().await.map_err(|e| RelayError::Midstream(e.into()))?;
+        return Ok(());
+    }
     let mut masker = ByteMasker { needles: reals, pending: Vec::new() };
     if dechunk {
         return relay_dechunked_masked(up, client, body_start, &mut masker, inner.idle_timeout).await;
@@ -898,6 +1005,15 @@ where
             client.flush().await.map_err(mid)?;
         }
     }
-    client.write_all(&masker.finish()).await.map_err(mid)?;
-    client.flush().await.map_err(mid)
+    let tail = masker.finish();
+    if !tail.is_empty() {
+        tokio::time::timeout(inner.idle_timeout, client.write_all(&tail))
+            .await
+            .map_err(|_| RelayError::Midstream(SwarmError::Timeout(inner.idle_timeout.as_millis() as u64)))?
+            .map_err(mid)?;
+    }
+    tokio::time::timeout(inner.idle_timeout, client.flush())
+        .await
+        .map_err(|_| RelayError::Midstream(SwarmError::Timeout(inner.idle_timeout.as_millis() as u64)))?
+        .map_err(mid)
 }

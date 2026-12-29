@@ -10,7 +10,8 @@
 
 use agent_swarm_pty::{
     FencedWriteFrame, PtyError, PtyHost, PtySize, PtySocketClient, PtySocketServer, PtySpawnConfig,
-    SocketTakeoverOutcome, TakeoverMode, atomic_socket_takeover, probe_socket_alive,
+    SocketTakeoverOutcome, TakeoverMode, WindowsConPtyFenceBackend, atomic_socket_takeover, fenced_write_via_backend,
+    probe_socket_alive,
 };
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::sync::Arc;
@@ -315,4 +316,231 @@ async fn atomic_socket_takeover_handles_fresh_stale_live_concurrent_and_inode_sa
         .filter(|e| e.file_name().to_string_lossy().starts_with(".p"))
         .collect();
     assert!(leftover_temps.is_empty(), "leftover temporary sockets found: {leftover_temps:?}");
+}
+
+#[tokio::test]
+async fn atomic_socket_takeover_serializes_concurrent_claim_if_dead_over_stale_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let stale_path = dir.path().join("stale-race.sock");
+
+    // Leave a real stale socket file on disk from a dropped listener.
+    {
+        let _dead = StdUnixListener::bind(&stale_path).unwrap();
+    }
+    assert!(stale_path.exists());
+    assert!(!probe_socket_alive(&stale_path, Duration::from_millis(100), false).await);
+
+    // 8 concurrent daemons race with ClaimIfDead against the stale socket:
+    // strictly 1 must win ReplacedStale and the other 7 must see SocketAlreadyAlive.
+    let barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let p = stale_path.clone();
+        let b = Arc::clone(&barrier);
+        tasks.push(tokio::spawn(async move {
+            b.wait().await;
+            atomic_socket_takeover(&p, Duration::from_millis(200), TakeoverMode::ClaimIfDead).await
+        }));
+    }
+
+    let mut winners = Vec::new();
+    let mut already_alive = 0usize;
+    for t in tasks {
+        match t.await.unwrap() {
+            Ok(owned) => winners.push(owned),
+            Err(PtyError::SocketAlreadyAlive(_)) => already_alive += 1,
+            Err(other) => panic!("unexpected stale-race error: {other:?}"),
+        }
+    }
+    assert_eq!(winners.len(), 1, "strictly one racer must replace a stale socket");
+    assert_eq!(winners[0].outcome(), SocketTakeoverOutcome::ReplacedStale);
+    assert_eq!(already_alive, 7);
+    assert!(probe_socket_alive(&stale_path, Duration::from_millis(200), false).await);
+
+    let leftover_temps: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".p"))
+        .collect();
+    assert!(leftover_temps.is_empty(), "leftover temporary sockets found: {leftover_temps:?}");
+    drop(winners);
+}
+
+#[tokio::test]
+async fn claim_controller_fences_active_old_stream_and_reports_ring_wraparound_dropped_bytes() {
+    let host = Arc::new(PtyHost::new("ctrl-v1"));
+    let epoch1 = host.controller_epoch();
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("fence-stream.sock");
+    let server = PtySocketServer::bind(&sock, Arc::clone(&host), Duration::from_millis(200), TakeoverMode::ClaimIfDead)
+        .await
+        .unwrap();
+
+    // Small ring (256 bytes) with a long-lived child so we can test BOTH active-stream fencing
+    // and bounded ring wraparound `dropped_bytes` reporting over IPC.
+    let cfg = PtySpawnConfig::new("/bin/sh", ["-c", "printf 'START\\n'; sleep 5"]).with_ring_capacity(256);
+    let desc = host.spawn_pty(epoch1, &cfg).unwrap();
+    let pty_id = desc.pty_id;
+
+    // Controller 1 attaches an active live stream and keeps it open.
+    let mut c1_stream = PtySocketClient::connect(&sock).await.unwrap();
+    c1_stream.begin_resume_stream(epoch1, pty_id, 0).await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(3), c1_stream.next_stream_chunk())
+        .await
+        .expect("timed out waiting for initial chunk")
+        .unwrap()
+        .expect("expected START chunk");
+    assert!(String::from_utf8_lossy(&first.data).contains("START"));
+
+    // Controller 2 prepares handover and claims ownership -> epoch advances to 2.
+    let mut c2 = PtySocketClient::connect(&sock).await.unwrap();
+    let manifest = c2.prepare_handover().await.unwrap();
+    let claimed = c2.claim_controller(&manifest.handover_token, "ctrl-v2").await.unwrap();
+    assert_eq!(claimed.controller_epoch, epoch1 + 1);
+
+    // Controller 1's ALREADY-ACTIVE stream MUST be fenced out immediately (not hang waiting for EOF).
+    let fenced = tokio::time::timeout(Duration::from_secs(2), c1_stream.next_stream_chunk())
+        .await
+        .expect("active stale stream must terminate promptly on claim_controller");
+    assert!(
+        matches!(fenced, Err(PtyError::Protocol(ref msg)) if msg.contains("stale controller epoch")),
+        "expected stale controller epoch termination on old stream, got {fenced:?}"
+    );
+
+    // Spawn a second PTY with tiny 64-byte ring that overflows and verify `dropped_bytes > 0` over IPC.
+    let overflow_cfg = PtySpawnConfig::new("/bin/sh", ["-c", "printf '%0200d' 0"]).with_ring_capacity(64);
+    let overflow_desc = host.spawn_pty(claimed.controller_epoch, &overflow_cfg).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let ptys = host.list_ptys();
+        let entry = ptys.iter().find(|p| p.pty_id == overflow_desc.pty_id).unwrap();
+        if entry.end_offset >= 200 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for 200 bytes to fill 64-byte ring");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let mut c2_overflow = PtySocketClient::connect(&sock).await.unwrap();
+    c2_overflow.begin_resume_stream(claimed.controller_epoch, overflow_desc.pty_id, 0).await.unwrap();
+    let chunk = tokio::time::timeout(Duration::from_secs(3), c2_overflow.next_stream_chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("expected wrapped chunk");
+    assert!(chunk.dropped_bytes >= 136, "expected >= 136 dropped bytes, got {}", chunk.dropped_bytes);
+    assert_eq!(chunk.data.len(), 64);
+
+    server.shutdown().await;
+    host.terminate_all();
+}
+
+#[test]
+fn windows_conpty_fence_backend_enforces_foreground_job_pid_contract() {
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    #[derive(Debug)]
+    struct InProcessConPtyBackend {
+        fg_pid: AtomicI32,
+        written: parking_lot::Mutex<Vec<u8>>,
+    }
+
+    impl WindowsConPtyFenceBackend for InProcessConPtyBackend {
+        fn query_foreground_job_pid(&self, _pty_id: u32) -> agent_swarm_pty::PtyResult<i32> {
+            Ok(self.fg_pid.load(Ordering::Acquire))
+        }
+
+        fn write_bytes(&self, _pty_id: u32, bytes: &[u8]) -> agent_swarm_pty::PtyResult<usize> {
+            self.written.lock().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+    }
+
+    let backend = InProcessConPtyBackend { fg_pid: AtomicI32::new(4200), written: parking_lot::Mutex::new(Vec::new()) };
+
+    // Non-positive fence rejected.
+    assert!(matches!(fenced_write_via_backend(1, 0, b"x", &backend), Err(PtyError::InvalidFencePgid(0))));
+    // Matching job PID writes cleanly.
+    assert_eq!(fenced_write_via_backend(1, 4200, b"ok\n", &backend).unwrap(), 3);
+    assert_eq!(*backend.written.lock(), b"ok\n");
+    // Foreground job exits back to shell PID 1000 -> stale write to 4200 rejected without writing a byte.
+    backend.fg_pid.store(1000, Ordering::Release);
+    assert!(matches!(
+        fenced_write_via_backend(1, 4200, b"shell_inject\n", &backend),
+        Err(PtyError::ForegroundPgidMismatch { pty_id: 1, expected: 4200, actual: 1000 })
+    ));
+    assert_eq!(*backend.written.lock(), b"ok\n");
+}
+
+#[tokio::test]
+async fn pty_socket_server_replaces_hung_unresponsive_listener_and_rejects_live_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("server-probe.sock");
+
+    // 1. A hung listener that is bound in the kernel (connect succeeds) but never
+    //    accepts or responds to CMD_PING MUST be detected and replaced under ClaimIfDead.
+    let _hung_listener = StdUnixListener::bind(&sock).unwrap();
+    let host1 = Arc::new(PtyHost::new("daemon-1"));
+    let server1 =
+        PtySocketServer::bind(&sock, Arc::clone(&host1), Duration::from_millis(80), TakeoverMode::ClaimIfDead)
+            .await
+            .expect("PtySocketServer must replace a hung listener that fails CMD_PING");
+    assert_eq!(server1.takeover_outcome(), SocketTakeoverOutcome::ReplacedStale);
+
+    // 2. Now that server1 IS live and answering CMD_PING, a second ClaimIfDead MUST fail with SocketAlreadyAlive.
+    let host2 = Arc::new(PtyHost::new("daemon-2"));
+    let err = PtySocketServer::bind(&sock, Arc::clone(&host2), Duration::from_millis(200), TakeoverMode::ClaimIfDead)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, PtyError::SocketAlreadyAlive(_)), "expected SocketAlreadyAlive, got {err:?}");
+
+    // 3. Large fenced write (> 4 KiB N_TTY_BUF_SIZE) over non-blocking PTY master FD completes cleanly via IPC.
+    let epoch = host1.controller_epoch();
+    let cfg = PtySpawnConfig::new("/bin/sh", ["-c", "stty -echo raw; cat"]);
+    let desc = host1.spawn_pty(epoch, &cfg).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let fg_pgid = loop {
+        if let Ok(pgid) = host1.foreground_pgid(desc.pty_id) {
+            if pgid > 0 {
+                break pgid;
+            }
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let mut client = PtySocketClient::connect(&sock).await.unwrap();
+    let payload = vec![b'X'; 12 * 1024];
+    let n = client
+        .fenced_write(epoch, FencedWriteFrame::new(desc.pty_id, fg_pgid, payload.clone()))
+        .await
+        .expect("12 KiB fenced write over non-blocking PTY master should succeed");
+    assert_eq!(n, payload.len());
+
+    server1.shutdown().await;
+    host1.terminate_all();
+}
+
+#[tokio::test]
+async fn atomic_socket_takeover_refuses_to_overwrite_non_socket_file_or_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let regular_file = dir.path().join("important.txt");
+    std::fs::write(&regular_file, b"do-not-overwrite").unwrap();
+
+    // Both ClaimIfDead and ForceReplace MUST refuse to clobber a non-socket regular file.
+    for mode in [TakeoverMode::ClaimIfDead, TakeoverMode::ForceReplace] {
+        let err = atomic_socket_takeover(&regular_file, Duration::from_millis(100), mode).await.unwrap_err();
+        assert!(matches!(err, PtyError::Protocol(_)), "expected Protocol error for non-socket file, got {err:?}");
+        assert_eq!(std::fs::read(&regular_file).unwrap(), b"do-not-overwrite");
+    }
+
+    // Symlink at target path MUST also be rejected fail-closed without removing or modifying it.
+    let link = dir.path().join("sym.sock");
+    std::os::unix::fs::symlink(&regular_file, &link).unwrap();
+    let err = atomic_socket_takeover(&link, Duration::from_millis(100), TakeoverMode::ForceReplace).await.unwrap_err();
+    assert!(matches!(err, PtyError::Protocol(_)), "expected Protocol error for symlink target, got {err:?}");
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(&regular_file).unwrap(), b"do-not-overwrite");
 }

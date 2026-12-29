@@ -86,11 +86,52 @@ async fn goose_driver_end_to_end_start_resume_capsule_and_registry() {
     session.close().await.unwrap();
 
     // Wake transparently and verify state survived hibernation!
-    let mut woken = wake_hibernated_session(&driver, ctx, &record).await.unwrap();
+    let mut woken = wake_hibernated_session(&driver, ctx.clone(), &record).await.unwrap();
     assert!(woken.preamble.is_none(), "native resume should be lossless without a preamble");
     assert_eq!(woken.session.kind(), HarnessKind::Goose);
     assert_eq!(woken.session.prompt("recall").await.unwrap().text, "memory=cedar");
     woken.session.close().await.unwrap();
+
+    // Cross-harness wake: a ClaudeCode record with a foreign native_handle must
+    // NOT pass Claude's handle to Goose `session/load`; it must fall back to capsule import.
+    let mut foreign_capsule = record.capsule.clone().unwrap();
+    foreign_capsule.source_harness = HarnessKind::ClaudeCode;
+    foreign_capsule.native_handle = Some("claude-foreign-handle-99".into());
+    let foreign_record = HibernatedSessionRecord {
+        harness: HarnessKind::ClaudeCode,
+        native_handle: Some("claude-foreign-handle-99".into()),
+        capsule: Some(foreign_capsule),
+        ..record.clone()
+    };
+    let cross_woken = wake_hibernated_session(&driver, ctx.clone(), &foreign_record).await.unwrap();
+    assert_eq!(cross_woken.report.mode, agent_swarm_core::ImportMode::PromptEnvelope);
+    assert!(cross_woken.preamble.is_some(), "cross-harness wake must fall back to capsule prompt envelope");
+    cross_woken.session.close().await.unwrap();
+
+    // Flag-injection handle MUST still fail closed even when a capsule is present.
+    let bad_handle_record = HibernatedSessionRecord {
+        harness: HarnessKind::Goose,
+        native_handle: Some("--inject-flag".into()),
+        capsule: record.capsule.clone(),
+        ..record.clone()
+    };
+    assert!(wake_hibernated_session(&driver, ctx.clone(), &bad_handle_record).await.is_err());
+
+    // Validated but expired/missing native handle on disk falls back to portable capsule import.
+    let expired_record = HibernatedSessionRecord {
+        harness: HarnessKind::Goose,
+        native_handle: Some("nonexistent-pruned-session-id".into()),
+        capsule: record.capsule.clone(),
+        ..record
+    };
+    let fallback_woken = wake_hibernated_session(&driver, ctx, &expired_record).await.unwrap();
+    assert_eq!(fallback_woken.report.mode, agent_swarm_core::ImportMode::PromptEnvelope);
+    assert!(
+        fallback_woken.report.notes.iter().any(|n| n.contains("fell back to capsule import")),
+        "expected fallback note in {:?}",
+        fallback_woken.report.notes
+    );
+    fallback_woken.session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -170,6 +211,38 @@ async fn async_permission_gate_hook_suspends_acp_turn_until_human_approves_or_co
     }
     assert!(decisions.contains(&"allow_once".to_owned()), "expected allow_once in {decisions:?}");
     assert!(decisions.contains(&"reject_once".to_owned()), "expected reject_once in {decisions:?}");
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn acp_permission_timeout_emits_cancelled_decision_event_and_cleans_up_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = GooseDriver::with_goose_config(GooseConfig::from_acp(
+        AcpV1Config::new(TEST_AGENT, ["--protocol", "acp"]).with_permission_timeout(Duration::from_millis(60)),
+    ));
+    let gate_hook = Arc::new(PermissionGateHook::new().with_timeout(Duration::from_secs(30)));
+
+    let mut ctx = SessionContext::new(SessionId::random(), dir.path());
+    ctx.permission_hook = gate_hook.clone();
+    let mut session = driver.start_session(ctx).await.unwrap();
+    let mut events_rx = session.events();
+
+    // Nobody approves -> ACP permission_timeout (60ms) fires and drops decide_async future.
+    let outcome = session.prompt("write timeout.txt").await.unwrap();
+    assert_eq!(outcome.text, "permission=cancelled");
+
+    let mut decisions = Vec::new();
+    while let Ok(ev) = events_rx.try_recv() {
+        if let SwarmEventKind::PermissionDecision { decision, .. } = ev {
+            decisions.push(decision);
+        }
+    }
+    assert!(
+        decisions.contains(&"cancelled".to_owned()),
+        "timeout MUST emit PermissionDecision(cancelled); got {decisions:?}"
+    );
+    assert!(gate_hook.list_pending().is_empty(), "timeout drop guard must clear pending waiters");
+    assert_eq!(gate_hook.gate().lock().pending_count(), 0, "timeout drop guard must evict from PermissionGate");
     session.close().await.unwrap();
 }
 

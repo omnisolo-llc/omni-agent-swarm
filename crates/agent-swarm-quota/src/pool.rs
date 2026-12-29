@@ -726,12 +726,19 @@ impl AuthPool {
     }
 
     /// Restore persisted cooldown and quota-usage metadata onto matching slots
-    /// already registered in this pool. Unknown slots are ignored; expired
+    /// already registered in this pool. Unknown slots, unsupported schema versions,
+    /// or slots whose provider changed across restart are ignored; expired
     /// cooldowns and passed reset windows are cleared automatically via `now_ms`.
     pub fn restore_cooldown_snapshot(&self, snapshot: &AuthPoolCooldownSnapshot, now_ms: u64) {
+        if snapshot.version != 1 {
+            return;
+        }
         let mut inner = self.inner.lock();
         for rec in &snapshot.slots {
             if let Some(state) = inner.find_mut(&rec.slot_id) {
+                if state.slot.provider != rec.provider {
+                    continue;
+                }
                 if rec.used_pct.is_finite() {
                     state.used_pct = rec.used_pct.clamp(0.0, 100.0);
                 }
@@ -1166,5 +1173,15 @@ mod tests {
         let p3 = pool(PoolStrategy::default(), &["a", "b"]);
         p3.restore_cooldown_snapshot(&decoded, NOW + 200_000);
         assert_eq!(pick(&p3, NOW + 200_000), "a");
+
+        // Reconfigured slot with a different provider must NOT inherit another provider's cooldown.
+        let reconfigured = AuthPool::new(
+            PoolStrategy::default(),
+            vec![AuthSlot::new("a", "anthropic", "a@example.test", PayerMode::NativeSubscription)],
+        );
+        reconfigured.restore_cooldown_snapshot(&decoded, NOW + 10_000);
+        let st = reconfigured.status(NOW + 10_000);
+        assert!(st[0].cooldown_until_ms.is_none());
+        assert_eq!(st[0].exhaustions, 0);
     }
 }

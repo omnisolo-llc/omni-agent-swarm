@@ -144,8 +144,15 @@ impl PermissionGateHook {
     /// `ui_nonce` and `input_digest` can succeed; all other actors fail closed.
     pub fn approve(&self, approval: PermissionApproval) -> std::result::Result<PermissionGrant, PermissionGateError> {
         let request_id = approval.request_id.clone();
-        let grant = self.gate.lock().approve(approval)?;
-        if let Some(waiter) = self.waiters.lock().remove(&request_id) {
+        // Canonical lock order: ALWAYS `gate` before `waiters` so `approve` and
+        // `deny` are strictly atomic and can never split-brain or deadlock.
+        let (grant, waiter) = {
+            let mut gate = self.gate.lock();
+            let grant = gate.approve(approval)?;
+            let waiter = self.waiters.lock().remove(&request_id);
+            (grant, waiter)
+        };
+        if let Some(waiter) = waiter {
             let _ = waiter.tx.send(PermissionGateOutcome::Approved(grant.clone()));
         }
         Ok(grant)
@@ -165,8 +172,13 @@ impl PermissionGateHook {
     ) -> std::result::Result<PendingPermissionRequest, PermissionGateError> {
         match actor {
             ApprovalActor::HumanUi { .. } => {
-                let req = self.gate.lock().deny(request_id, actor)?;
-                if let Some(waiter) = self.waiters.lock().remove(request_id) {
+                let (req, waiter) = {
+                    let mut gate = self.gate.lock();
+                    let req = gate.deny(request_id, actor)?;
+                    let waiter = self.waiters.lock().remove(request_id);
+                    (req, waiter)
+                };
+                if let Some(waiter) = waiter {
                     let _ = waiter.tx.send(PermissionGateOutcome::Denied { reason });
                 }
                 Ok(req)
@@ -175,14 +187,21 @@ impl PermissionGateHook {
                 if coordinator_id.trim().is_empty() {
                     return Err(PermissionGateError::InvalidRequest("coordinator_id is empty".into()));
                 }
-                let waiter = self
-                    .waiters
-                    .lock()
-                    .remove(request_id)
-                    .ok_or_else(|| PermissionGateError::UnknownRequest(request_id.to_owned()))?;
-                // Evict from PermissionGate so the denied request cannot be approved later.
-                let evict_actor = ApprovalActor::HumanUi { ui_nonce: waiter.internal_evict_nonce };
-                let _ = self.gate.lock().deny(request_id, &evict_actor);
+                // Canonical lock order (`gate` -> `waiters`): evict inside
+                // `PermissionGate` BEFORE removing the waiter so a concurrent
+                // `approve` and coordinator `deny` can never both succeed.
+                let waiter = {
+                    let mut gate = self.gate.lock();
+                    let mut waiters = self.waiters.lock();
+                    let Some(evict_nonce) = waiters.get(request_id).map(|w| w.internal_evict_nonce.clone()) else {
+                        return Err(PermissionGateError::UnknownRequest(request_id.to_owned()));
+                    };
+                    let evict_actor = ApprovalActor::HumanUi { ui_nonce: evict_nonce };
+                    let _ = gate.deny(request_id, &evict_actor)?;
+                    waiters
+                        .remove(request_id)
+                        .ok_or_else(|| PermissionGateError::UnknownRequest(request_id.to_owned()))?
+                };
                 let req = waiter.request.clone();
                 let _ = waiter.tx.send(PermissionGateOutcome::Denied { reason });
                 Ok(req)
@@ -234,9 +253,47 @@ impl PermissionGateHook {
     }
 
     fn cleanup_pending(&self, request_id: &str) {
-        if let Some(waiter) = self.waiters.lock().remove(request_id) {
+        // Canonical lock order: ALWAYS `gate` before `waiters`.
+        let mut gate = self.gate.lock();
+        let waiter = self.waiters.lock().remove(request_id);
+        if let Some(waiter) = waiter {
             let evict_actor = ApprovalActor::HumanUi { ui_nonce: waiter.internal_evict_nonce };
-            let _ = self.gate.lock().deny(request_id, &evict_actor);
+            let _ = gate.deny(request_id, &evict_actor);
+        }
+    }
+}
+
+struct PendingCleanupGuard {
+    gate: Arc<Mutex<PermissionGate>>,
+    waiters: Arc<Mutex<BTreeMap<String, PendingWaiter>>>,
+    request_id: String,
+    armed: bool,
+}
+
+impl PendingCleanupGuard {
+    fn new(
+        gate: Arc<Mutex<PermissionGate>>,
+        waiters: Arc<Mutex<BTreeMap<String, PendingWaiter>>>,
+        request_id: String,
+    ) -> Self {
+        Self { gate, waiters, request_id, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            // Canonical lock order: ALWAYS `gate` before `waiters`.
+            let mut gate = self.gate.lock();
+            let waiter = self.waiters.lock().remove(&self.request_id);
+            if let Some(waiter) = waiter {
+                let evict_actor = ApprovalActor::HumanUi { ui_nonce: waiter.internal_evict_nonce };
+                let _ = gate.deny(&self.request_id, &evict_actor);
+            }
         }
     }
 }
@@ -248,9 +305,10 @@ impl PermissionHook for PermissionGateHook {
 
     fn decide_async<'a>(&'a self, request: &'a PermissionRequest) -> PermissionDecisionFuture<'a> {
         Box::pin(async move {
-            // 1. Optional sync fast-path policy (only explicit allow options bypass human prompt).
+            // 1. Optional fast-path policy (only explicit allow options bypass human prompt).
             if let Some(fast) = &self.fast_path {
-                if let Some(opt_id) = fast.decide(request) {
+                let fast_opt = if fast.is_async() { fast.decide_async(request).await } else { fast.decide(request) };
+                if let Some(opt_id) = fast_opt {
                     if request
                         .options
                         .iter()
@@ -293,12 +351,23 @@ impl PermissionHook for PermissionGateHook {
                     PendingWaiter { tx, internal_evict_nonce: ui_nonce, request: pending.clone() },
                 );
             }
+            // Guarantees eviction from both `waiters` and `gate` even if the caller
+            // cancels/drops this future before `self.timeout` elapses.
+            let mut cleanup_guard =
+                PendingCleanupGuard::new(Arc::clone(&self.gate), Arc::clone(&self.waiters), request_id.clone());
             let _ = self.requests_tx.send(pending);
 
             match tokio::time::timeout(self.timeout, rx).await {
-                Ok(Ok(PermissionGateOutcome::Approved(_))) => Self::pick_allow_option(request),
-                Ok(Ok(PermissionGateOutcome::Denied { .. })) => Self::pick_reject_option(request),
+                Ok(Ok(PermissionGateOutcome::Approved(_))) => {
+                    cleanup_guard.disarm();
+                    Self::pick_allow_option(request)
+                }
+                Ok(Ok(PermissionGateOutcome::Denied { .. })) => {
+                    cleanup_guard.disarm();
+                    Self::pick_reject_option(request)
+                }
                 Ok(Err(_)) | Err(_) => {
+                    cleanup_guard.disarm();
                     self.cleanup_pending(&request_id);
                     None
                 }
@@ -402,5 +471,141 @@ mod tests {
         .unwrap();
         assert_eq!(waiter2.await.unwrap().as_deref(), Some("reject-1"));
         assert!(hook.list_pending().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_decide_async_future_evicts_pending_request_from_gate_and_waiters() {
+        let hook = Arc::new(PermissionGateHook::new().with_timeout(Duration::from_secs(300)));
+        let mut rx = hook.subscribe_requests();
+
+        let req = sample_request("shell", json!({ "command": "rm -rf /tmp/x" }));
+        let hook_clone = Arc::clone(&hook);
+        let handle = tokio::spawn(async move { hook_clone.decide_async(&req).await });
+
+        let pending =
+            tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.expect("missing broadcast").unwrap();
+        assert_eq!(hook.list_pending().len(), 1);
+
+        handle.abort();
+        let join_err = handle.await.unwrap_err();
+        assert!(join_err.is_cancelled(), "aborting decide_async task must drop its future: {join_err:?}");
+
+        // Drop guard MUST have evicted the cancelled request from both waiters and PermissionGate.
+        assert!(hook.list_pending().is_empty(), "cancelled request must not leak in waiters");
+        let late_approve = hook.approve(PermissionApproval {
+            request_id: pending.request_id.clone(),
+            actor: ApprovalActor::HumanUi { ui_nonce: pending.ui_nonce },
+            input_digest: pending.input_digest,
+            scope: PermissionScope::Once,
+        });
+        assert_eq!(
+            late_approve,
+            Err(PermissionGateError::UnknownRequest(pending.request_id)),
+            "late approval after cancellation must fail closed"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_registrations_timeouts_cancellations_and_approvals_never_deadlock() {
+        let hook = Arc::new(PermissionGateHook::new().with_timeout(Duration::from_millis(15)));
+        let mut rx = hook.subscribe_requests();
+
+        let resolver_hook = Arc::clone(&hook);
+        let resolver = tokio::spawn(async move {
+            let mut idx = 0usize;
+            while let Ok(Ok(pending)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                idx += 1;
+                if idx.is_multiple_of(3) {
+                    let _ = resolver_hook.approve(PermissionApproval {
+                        request_id: pending.request_id,
+                        actor: ApprovalActor::HumanUi { ui_nonce: pending.ui_nonce },
+                        input_digest: pending.input_digest,
+                        scope: PermissionScope::Once,
+                    });
+                } else if idx % 3 == 1 {
+                    let _ = resolver_hook.deny(
+                        &pending.request_id,
+                        &ApprovalActor::Coordinator { coordinator_id: "coord-stress".into() },
+                        Some("redirect".into()),
+                    );
+                }
+                // idx % 3 == 2 intentionally left to time out or be cancelled by caller.
+            }
+        });
+
+        let mut tasks = Vec::new();
+        for i in 0..48usize {
+            let h = Arc::clone(&hook);
+            tasks.push(tokio::spawn(async move {
+                let req = sample_request("exec", json!({ "command": format!("cmd-{i}") }));
+                if i.is_multiple_of(4) {
+                    let _ = tokio::time::timeout(Duration::from_millis(5), h.decide_async(&req)).await;
+                } else {
+                    let _ = h.decide_async(&req).await;
+                }
+            }));
+        }
+
+        for t in tasks {
+            tokio::time::timeout(Duration::from_secs(5), t).await.expect("deadlock detected").unwrap();
+        }
+        let _ = resolver.await;
+        assert!(hook.list_pending().is_empty(), "all timed-out/cancelled/resolved requests must be cleaned up");
+        assert_eq!(hook.gate().lock().pending_count(), 0, "PermissionGate must have zero leaked pending entries");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_human_approve_and_coordinator_deny_never_split_brain() {
+        let hook = Arc::new(PermissionGateHook::new().with_timeout(Duration::from_secs(5)));
+        let mut rx = hook.subscribe_requests();
+
+        for i in 0..32usize {
+            let req = sample_request("exec", json!({ "command": format!("cargo check --example e{i}") }));
+            let h_wait = Arc::clone(&hook);
+            let waiter = tokio::spawn(async move { h_wait.decide_async(&req).await });
+            let pending = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let b1 = Arc::clone(&barrier);
+            let h1 = Arc::clone(&hook);
+            let p1 = pending.clone();
+            let approve_task = tokio::spawn(async move {
+                b1.wait().await;
+                h1.approve(PermissionApproval {
+                    request_id: p1.request_id,
+                    actor: ApprovalActor::HumanUi { ui_nonce: p1.ui_nonce },
+                    input_digest: p1.input_digest,
+                    scope: PermissionScope::Once,
+                })
+            });
+
+            let b2 = Arc::clone(&barrier);
+            let h2 = Arc::clone(&hook);
+            let req_id = pending.request_id.clone();
+            let deny_task = tokio::spawn(async move {
+                b2.wait().await;
+                h2.deny(
+                    &req_id,
+                    &ApprovalActor::Coordinator { coordinator_id: "coord-race".into() },
+                    Some("redirect".into()),
+                )
+            });
+
+            let (approve_res, deny_res, outcome) = tokio::join!(approve_task, deny_task, waiter);
+            let approve_ok = approve_res.unwrap().is_ok();
+            let deny_ok = deny_res.unwrap().is_ok();
+            let decided = outcome.unwrap();
+
+            // Strictly ONE of approve or deny must succeed, and the waiter MUST
+            // observe the exact winning decision (never split-brain!).
+            assert_ne!(approve_ok, deny_ok, "exactly one of approve/deny must succeed");
+            if approve_ok {
+                assert_eq!(decided.as_deref(), Some("allow-1"));
+            } else {
+                assert_eq!(decided.as_deref(), Some("reject-1"));
+            }
+        }
+        assert!(hook.list_pending().is_empty());
+        assert_eq!(hook.gate().lock().pending_count(), 0);
     }
 }

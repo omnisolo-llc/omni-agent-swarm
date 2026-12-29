@@ -75,16 +75,23 @@ struct ControllerState {
 /// foreground-pgid fenced writes, and zero-loss live daemon handover.
 #[derive(Debug)]
 pub struct PtyHost {
+    /// Causal barrier serializing controller operations (`read`) against
+    /// `prepare_handover` / `claim_controller` (`write`). Always acquired before
+    /// `controller` and `ptys`.
+    op_gate: RwLock<()>,
     ptys: RwLock<BTreeMap<PtyId, Arc<NativePty>>>,
     next_id: AtomicU32,
     controller: Mutex<ControllerState>,
+    epoch_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl PtyHost {
     /// Create a host initially owned by `initial_controller_id` at epoch `1`.
     #[must_use]
     pub fn new(initial_controller_id: impl Into<String>) -> Self {
+        let (epoch_tx, _) = tokio::sync::watch::channel(1u64);
         Self {
+            op_gate: RwLock::new(()),
             ptys: RwLock::new(BTreeMap::new()),
             next_id: AtomicU32::new(1),
             controller: Mutex::new(ControllerState {
@@ -92,6 +99,7 @@ impl PtyHost {
                 epoch: 1,
                 pending_handover: None,
             }),
+            epoch_tx,
         }
     }
 
@@ -99,6 +107,13 @@ impl PtyHost {
     #[must_use]
     pub fn controller_epoch(&self) -> u64 {
         self.controller.lock().epoch
+    }
+
+    /// Subscribe to monotonic controller epoch transitions so active stream
+    /// subscriptions terminate immediately when superseded by `claim_controller`.
+    #[must_use]
+    pub fn subscribe_epoch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.epoch_tx.subscribe()
     }
 
     /// Current active controller identifier.
@@ -130,6 +145,7 @@ impl PtyHost {
 
     /// Spawn a new PTY under the active controller `epoch`.
     pub fn spawn_pty(&self, epoch: u64, cfg: &PtySpawnConfig) -> PtyResult<PtyDescriptor> {
+        let _op = self.op_gate.read();
         self.verify_epoch(epoch)?;
         let pty_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let pty = Arc::new(NativePty::spawn(pty_id, cfg)?);
@@ -147,6 +163,7 @@ impl PtyHost {
     /// Execute `CMD_FENCED_WRITE`: checks both controller `epoch` AND kernel
     /// foreground process-group id (`tcgetpgrp`) before writing a single byte.
     pub fn fenced_write(&self, epoch: u64, frame: &FencedWriteFrame) -> PtyResult<usize> {
+        let _op = self.op_gate.read();
         self.verify_epoch(epoch)?;
         let pty = self.get_pty(frame.pty_id)?;
         pty.fenced_write(frame.expected_fg_pgid, &frame.bytes)
@@ -154,6 +171,7 @@ impl PtyHost {
 
     /// Unfenced write bound to controller `epoch`.
     pub fn write_raw(&self, epoch: u64, pty_id: PtyId, bytes: &[u8]) -> PtyResult<usize> {
+        let _op = self.op_gate.read();
         self.verify_epoch(epoch)?;
         let pty = self.get_pty(pty_id)?;
         pty.write_raw(bytes)
@@ -161,6 +179,7 @@ impl PtyHost {
 
     /// Resize a PTY bound to controller `epoch`.
     pub fn resize(&self, epoch: u64, pty_id: PtyId, size: PtySize) -> PtyResult<()> {
+        let _op = self.op_gate.read();
         self.verify_epoch(epoch)?;
         let pty = self.get_pty(pty_id)?;
         pty.resize(size)
@@ -175,10 +194,13 @@ impl PtyHost {
     /// Step 1 of zero-loss live daemon handover: establish a causal barrier
     /// snapshotting every live PTY's offsets and minting a one-time claim token.
     ///
-    /// Background PTY reader threads continue draining kernel master FDs into
-    /// each PTY's bounded ring buffer throughout handover so zero bytes are lost
-    /// and child processes never stall on full PTY buffers.
+    /// Acquires the exclusive causal barrier (`op_gate`) so all in-flight
+    /// controller writes/resizes complete before snapshotting offsets. Background
+    /// PTY reader threads continue draining kernel master FDs into each PTY's
+    /// bounded ring buffer throughout handover so zero bytes are lost and child
+    /// processes never stall on full PTY buffers.
     pub fn prepare_handover(&self) -> PtyResult<HandoverManifest> {
+        let _barrier = self.op_gate.write();
         let mut ctrl = self.controller.lock();
         let token = format!("ho_{}", uuid::Uuid::new_v4().simple());
         let ptys = self.list_ptys();
@@ -188,12 +210,14 @@ impl PtyHost {
 
     /// Step 2 of zero-loss live daemon handover: atomically transfer controller
     /// ownership to `new_controller_id`, advance `controller_epoch`, and fence
-    /// out the previous controller.
+    /// out the previous controller (including terminating any active stream
+    /// subscriptions bound to the old epoch).
     pub fn claim_controller(
         &self,
         handover_token: &str,
         new_controller_id: impl Into<String>,
     ) -> PtyResult<ClaimedController> {
+        let _barrier = self.op_gate.write();
         let mut ctrl = self.controller.lock();
         let pending = ctrl.pending_handover.as_ref().ok_or(PtyError::HandoverNotPrepared)?;
         let token_ok = handover_token.len() == pending.token.len()
@@ -204,8 +228,10 @@ impl PtyHost {
         ctrl.pending_handover = None;
         ctrl.epoch = ctrl.epoch.saturating_add(1);
         ctrl.controller_id = new_controller_id.into();
+        let new_epoch = ctrl.epoch;
+        let _ = self.epoch_tx.send(new_epoch);
         let ptys = self.list_ptys();
-        Ok(ClaimedController { controller_id: ctrl.controller_id.clone(), controller_epoch: ctrl.epoch, ptys })
+        Ok(ClaimedController { controller_id: ctrl.controller_id.clone(), controller_epoch: new_epoch, ptys })
     }
 
     /// Step 3 of zero-loss live daemon handover: attach a stream reader at
@@ -213,6 +239,7 @@ impl PtyHost {
     /// and seamlessly transitions into live output with zero loss and zero
     /// duplicates.
     pub fn resume_stream(&self, epoch: u64, pty_id: PtyId, from_offset: u64) -> PtyResult<PtyStreamReader> {
+        let _op = self.op_gate.read();
         self.verify_epoch(epoch)?;
         let pty = self.get_pty(pty_id)?;
         Ok(pty.ring().subscribe_from(from_offset))
@@ -220,8 +247,12 @@ impl PtyHost {
 
     /// Terminate and remove a single PTY.
     pub fn close_pty(&self, epoch: u64, pty_id: PtyId) -> PtyResult<()> {
-        self.verify_epoch(epoch)?;
-        let pty = self.ptys.write().remove(&pty_id).ok_or(PtyError::NotFound(pty_id))?;
+        let pty = {
+            let _op = self.op_gate.read();
+            self.verify_epoch(epoch)?;
+            self.ptys.write().remove(&pty_id).ok_or(PtyError::NotFound(pty_id))?
+        };
+        // Release `op_gate` before waiting for child process teardown.
         pty.terminate();
         Ok(())
     }

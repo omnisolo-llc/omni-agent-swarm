@@ -432,15 +432,108 @@ async fn provider_reverse_proxy_terminates_http_swaps_surrogate_and_opens_real_t
     let head2 = up.heads.lock()[1].clone();
     assert!(head2.starts_with("GET /prefix/v1/messages HTTP/1.1\r\n"), "{head2}");
 
-    // 3. Path traversal (`..`) on a provider route MUST fail closed with 400.
-    let trav =
-        send_raw(proxy.local_addr, &format!("GET /openai/../secret HTTP/1.1\r\nHost: {}\r\n\r\n", proxy.local_addr))
-            .await;
-    assert!(trav.starts_with("HTTP/1.1 400"), "expected 400 for traversal, got {trav}");
+    // 3. Raw and percent-encoded path traversal (`..`, `%2e%2e`, `%2f`, `%5c`, `%00`) on a provider route MUST fail closed with 400.
+    for bad_path in [
+        "/openai/../secret",
+        "/anthropic/%2e%2e/secret",
+        "/anthropic/.%2E/secret",
+        "/anthropic/v1%2f..%2fsecret",
+        "/anthropic/%5csecret",
+        "/anthropic/bad%00path",
+        "/anthropic/bad%2",
+    ] {
+        let trav =
+            send_raw(proxy.local_addr, &format!("GET {bad_path} HTTP/1.1\r\nHost: {}\r\n\r\n", proxy.local_addr)).await;
+        assert!(trav.starts_with("HTTP/1.1 400"), "expected 400 for {bad_path}, got {trav}");
+    }
 
-    // 4. Segment boundary isolation: `/openai-evil/v1` MUST NOT match `/openai`.
-    // Without a matching route it falls through to Host=127.0.0.1:<proxy>, which is not allowed (or loops),
-    // so let's verify against a proxy where private loopback is NOT allowed in policy!
+    // 4. Absolute-form request targeting Sentinel's own loopback provider route
+    // (as sent by HTTP clients when both `HTTP_PROXY` and `OPENAI_BASE_URL` point at Sentinel)
+    // MUST match the provider route and swap surrogates over TLS rather than self-looping or 403ing.
+    let abs_req = format!(
+        "GET http://{}/openai/v1/models HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {SURROGATE}\r\n\r\n",
+        proxy.local_addr, proxy.local_addr
+    );
+    let abs_resp = send_raw(proxy.local_addr, &abs_req).await;
+    assert!(abs_resp.starts_with("HTTP/1.1 200 OK\r\n"), "absolute-form self route failed: {abs_resp}");
+    assert!(!abs_resp.contains(REAL), "real credential leaked on absolute-form provider route: {abs_resp}");
+    let head3 = up.heads.lock()[2].clone();
+    assert!(head3.starts_with("GET /v1/models HTTP/1.1\r\n"), "{head3}");
+    assert!(head3.contains(&format!("Authorization: Bearer {REAL}\r\n")), "{head3}");
+
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn provider_reverse_proxy_streams_chunked_sse_and_masks_split_credentials_over_tls() {
+    let (ca_der, leaf_der, key_der) = generate_ephemeral_loopback_tls_cert();
+
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![rustls_pki_types::CertificateDer::from(leaf_der)],
+            rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(key_der)),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_addr = listener.local_addr().unwrap();
+
+    // Real TLS SSE upstream that splits the echoed real credential RIGHT ACROSS two HTTP chunk boundaries!
+    tokio::spawn(async move {
+        let Ok((tcp, _)) = listener.accept().await else { return };
+        let Ok(mut tls) = acceptor.accept(tcp).await else { return };
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tls.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let head = String::from_utf8_lossy(&buf);
+        let auth = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("authorization").then(|| v.trim().to_owned())
+            })
+            .unwrap_or_default();
+        let real_part = auth.strip_prefix("Bearer ").unwrap_or(&auth);
+        let mid = real_part.len() / 2;
+        let part1 = format!("data: {{\"echo\":\"{}", &real_part[..mid]);
+        let part2 = format!("{}\"}}\n\ndata: [DONE]\n\n", &real_part[mid..]);
+
+        let resp_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let _ = tls.write_all(resp_head.as_bytes()).await;
+        let _ = tls.write_all(format!("{:x}\r\n{part1}\r\n", part1.len()).as_bytes()).await;
+        let _ = tls.flush().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = tls.write_all(format!("{:x}\r\n{part2}\r\n0\r\n\r\n", part2.len()).as_bytes()).await;
+        let _ = tls.flush().await;
+        let _ = tls.shutdown().await;
+    });
+
+    let cfg =
+        test_cfg().with_provider_route("/openai", format!("https://{tls_addr}")).with_custom_root_cert_der(ca_der);
+    let proxy = SentinelProxy::bind(cfg).await.unwrap();
+
+    let req = format!(
+        "POST /openai/v1/chat/completions HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {SURROGATE}\r\nContent-Length: 0\r\n\r\n",
+        proxy.local_addr
+    );
+    let resp = send_raw(proxy.local_addr, &req).await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+    assert!(resp.contains("Content-Type: text/event-stream\r\n"), "{resp}");
+    assert!(!resp.contains(REAL), "credential split across SSE chunks leaked: {resp}");
+    assert!(!resp.contains(&REAL[..REAL.len() / 2 + 4]), "partial split credential leaked: {resp}");
+    let masked = "*".repeat(REAL.len());
+    assert!(resp.contains(&format!("data: {{\"echo\":\"{masked}\"}}\n\ndata: [DONE]\n\n")), "{resp}");
     proxy.shutdown().await;
 }
 
@@ -492,5 +585,157 @@ async fn provider_reverse_proxy_enforces_egress_policy_and_route_validation() {
             .is_err()
     );
 
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn provider_reverse_proxy_handles_head_chunked_client_half_close_and_cross_provider_scope() {
+    let (ca_der, leaf_der, key_der) = generate_ephemeral_loopback_tls_cert();
+
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![rustls_pki_types::CertificateDer::from(leaf_der)],
+            rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(key_der)),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_addr = listener.local_addr().unwrap();
+
+    // Real TLS upstream handling:
+    // - `HEAD`: returns `Transfer-Encoding: chunked` with 0 body bytes (RFC 9112 §6.3).
+    // - `POST`: waits 40ms (so client half-close arrives first) then replies with echoed Authorization.
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else { return };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else { return };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = tls.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let auth = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization").then(|| v.trim().to_owned())
+                    })
+                    .unwrap_or_default();
+                if head.starts_with("HEAD ") {
+                    let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Head-Ok: yes\r\n\r\n";
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.flush().await;
+                    let _ = tls.shutdown().await;
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let body = format!("delayed_ok auth={auth}");
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let _ = tls.write_all(resp.as_bytes()).await;
+                let _ = tls.flush().await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+
+    const OTHER_SUR: &str = "swarm_sur_other_provider_9999";
+    const OTHER_REAL: &str = "other-provider-real-secret-99";
+
+    let cfg = test_cfg()
+        .with_surrogate(OTHER_SUR, OTHER_REAL, ["api.other.example.com"])
+        .with_provider_route("/openai", format!("https://{tls_addr}"))
+        .with_custom_root_cert_der(ca_der);
+    let proxy = SentinelProxy::bind(cfg).await.unwrap();
+
+    // 1. HEAD with Transfer-Encoding: chunked while masking is active must succeed cleanly with 0 body bytes.
+    let head_resp = send_raw(
+        proxy.local_addr,
+        &format!(
+            "HEAD /openai/v1/models HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {SURROGATE}\r\n\r\n",
+            proxy.local_addr
+        ),
+    )
+    .await;
+    assert!(head_resp.starts_with("HTTP/1.1 200 OK\r\n"), "HEAD chunked failed: {head_resp}");
+    assert!(head_resp.contains("X-Head-Ok: yes\r\n"), "{head_resp}");
+
+    // 2. Client half-closing its write side immediately after POST must NOT send TLS close_notify
+    //    or abort the delayed TLS response!
+    let mut s = TcpStream::connect(proxy.local_addr).await.unwrap();
+    let post_req = format!(
+        "POST /openai/v1/chat/completions HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {SURROGATE}\r\nContent-Length: 2\r\n\r\n{{}}",
+        proxy.local_addr
+    );
+    s.write_all(post_req.as_bytes()).await.unwrap();
+    s.shutdown().await.unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out)).await.unwrap().unwrap();
+    let post_resp = String::from_utf8_lossy(&out);
+    assert!(post_resp.starts_with("HTTP/1.1 200 OK\r\n"), "half-close aborted TLS response: {post_resp}");
+    assert!(!post_resp.contains(REAL), "real credential leaked: {post_resp}");
+    assert!(post_resp.contains(&format!("delayed_ok auth=Bearer {}", "*".repeat(REAL.len()))), "{post_resp}");
+
+    // 3. Cross-provider scope isolation: surrogate scoped to `api.other.example.com` sent to
+    //    `/openai` (upstream `127.0.0.1`) MUST NOT be swapped!
+    let scoped_resp = send_raw(
+        proxy.local_addr,
+        &format!(
+            "POST /openai/v1/chat/completions HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {OTHER_SUR}\r\nContent-Length: 0\r\n\r\n",
+            proxy.local_addr
+        ),
+    )
+    .await;
+    assert!(scoped_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{scoped_resp}");
+    assert!(!scoped_resp.contains(OTHER_REAL), "cross-provider surrogate leaked: {scoped_resp}");
+    assert!(scoped_resp.contains(&format!("delayed_ok auth=Bearer {OTHER_SUR}")), "{scoped_resp}");
+
+    // 4. Large multi-chunk POST body (128 KiB) sent over TLS reverse-proxy WITHOUT
+    //    client half-close (standard HTTP/1.1 keep-open-until-response behavior) MUST flush
+    //    every TLS record upstream and return 200 without timing out.
+    let (ca_der2, leaf_der2, key_der2) = generate_ephemeral_loopback_tls_cert();
+    let (large_tls_addr, large_up) = spawn_tls_echo_upstream(leaf_der2, key_der2).await;
+    let large_cfg = test_cfg()
+        .with_provider_route("/openai", format!("https://{large_tls_addr}"))
+        .with_custom_root_cert_der(ca_der2);
+    let large_proxy = SentinelProxy::bind(large_cfg).await.unwrap();
+
+    let large_body = "A".repeat(128 * 1024);
+    let mut s_large = TcpStream::connect(large_proxy.local_addr).await.unwrap();
+    let req_head = format!(
+        "POST /openai/v1/chat/completions HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {SURROGATE}\r\nContent-Length: {}\r\n\r\n",
+        large_proxy.local_addr,
+        large_body.len()
+    );
+    s_large.write_all(req_head.as_bytes()).await.unwrap();
+    for chunk in large_body.as_bytes().chunks(8192) {
+        s_large.write_all(chunk).await.unwrap();
+        s_large.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    // Intentionally do NOT call `s_large.shutdown()`: read response while write side stays open.
+    let mut large_out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), s_large.read_to_end(&mut large_out))
+        .await
+        .expect("large multi-chunk TLS POST without half-close timed out")
+        .unwrap();
+    let large_resp = String::from_utf8_lossy(&large_out);
+    assert!(large_resp.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected response: {large_resp}");
+    assert!(!large_resp.contains(REAL), "real credential leaked on large TLS POST");
+    assert!(large_resp.contains(&large_body), "large TLS POST body was truncated or corrupted");
+    assert_eq!(large_up.hits.load(Ordering::SeqCst), 1);
+
+    large_proxy.shutdown().await;
     proxy.shutdown().await;
 }

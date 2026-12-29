@@ -168,20 +168,27 @@ pub fn evaluate_hibernation(
         reasons.push(HibernationBlockReason::PendingPermissions { count: candidate.pending_permissions });
     }
 
-    let idle_duration_ms = now_ms.saturating_sub(candidate.idle_since_ms);
-    if idle_duration_ms < policy.idle_ttl_ms {
-        reasons.push(HibernationBlockReason::IdleTtlNotElapsed {
-            remaining_ms: policy.idle_ttl_ms.saturating_sub(idle_duration_ms),
-        });
-    }
+    let idle_duration_ms = if now_ms < candidate.idle_since_ms {
+        reasons.push(HibernationBlockReason::IdleTtlNotElapsed { remaining_ms: policy.idle_ttl_ms.max(1) });
+        0
+    } else {
+        let dur = now_ms - candidate.idle_since_ms;
+        if dur < policy.idle_ttl_ms {
+            reasons.push(HibernationBlockReason::IdleTtlNotElapsed {
+                remaining_ms: policy.idle_ttl_ms.saturating_sub(dur),
+            });
+        }
+        dur
+    };
 
     let valid_handle =
         candidate.native_handle.as_deref().filter(|h| validate_resume_handle(h).is_ok()).map(str::to_owned);
 
     let wake_strategy = match valid_handle {
         Some(handle) => Some(WakeStrategy::NativeResume { handle }),
-        None if policy.allow_capsule_fallback && candidate.has_capsule => Some(WakeStrategy::CapsuleImport),
-        None if !policy.require_resume_handle => Some(WakeStrategy::CapsuleImport),
+        None if candidate.has_capsule && (policy.allow_capsule_fallback || !policy.require_resume_handle) => {
+            Some(WakeStrategy::CapsuleImport)
+        }
         None => {
             reasons.push(HibernationBlockReason::MissingResumeHandle);
             None
@@ -246,22 +253,44 @@ pub async fn wake_hibernated_session(
         ctx.model = record.model.clone();
     }
     if let Some(handle) = record.native_handle.as_deref() {
-        if driver.capabilities().native_resume {
+        // Native handles are strictly harness-scoped; cross-harness wakes must
+        // fall back to portable capsule import instead of sending a foreign handle.
+        if record.harness == driver.kind() && driver.capabilities().native_resume {
             validate_resume_handle(handle)?;
-            let session = driver.resume_session(ctx, handle).await?;
-            return Ok(ImportedSession {
-                session,
-                report: agent_swarm_core::LossReport {
-                    source_harness: record.harness.clone(),
-                    target_harness: driver.kind(),
-                    mode: agent_swarm_core::ImportMode::NativeResume,
-                    turns_carried: record.capsule.as_ref().map_or(0, |c| c.turns.len()),
-                    turns_dropped: 0,
-                    native_state_dropped: false,
-                    notes: Vec::new(),
-                },
-                preamble: None,
-            });
+            let fallback_ctx = record.capsule.is_some().then(|| ctx.clone());
+            match driver.resume_session(ctx, handle).await {
+                Ok(session) => {
+                    return Ok(ImportedSession {
+                        session,
+                        report: agent_swarm_core::LossReport {
+                            source_harness: record.harness.clone(),
+                            target_harness: driver.kind(),
+                            mode: agent_swarm_core::ImportMode::NativeResume,
+                            turns_carried: record.capsule.as_ref().map_or(0, |c| c.turns.len()),
+                            turns_dropped: 0,
+                            native_state_dropped: false,
+                            notes: Vec::new(),
+                        },
+                        preamble: None,
+                    });
+                }
+                Err(resume_err) => {
+                    if let (Some(capsule), Some(fb_ctx)) = (&record.capsule, fallback_ctx) {
+                        // Native resume already failed; clear `native_handle` so `import_capsule`
+                        // performs a clean portable PromptEnvelope import rather than re-attempting
+                        // a failed or mismatched `session/load`.
+                        let mut fallback_capsule = capsule.clone();
+                        fallback_capsule.native_handle = None;
+                        let mut imported = driver.import_capsule(fb_ctx, &fallback_capsule).await?;
+                        imported
+                            .report
+                            .notes
+                            .push(format!("native resume failed ({resume_err}); fell back to capsule import"));
+                        return Ok(imported);
+                    }
+                    return Err(resume_err);
+                }
+            }
         }
     }
     if let Some(capsule) = &record.capsule {
@@ -375,5 +404,35 @@ mod tests {
         assert!(build_resume_cli_args(&HarnessKind::ClaudeCode, "--malicious").is_err());
         assert!(build_resume_cli_args(&HarnessKind::ClaudeCode, "has space").is_err());
         assert!(build_resume_cli_args(&HarnessKind::DirectApi, "id").is_err());
+    }
+
+    #[test]
+    fn hibernation_fails_closed_on_future_idle_timestamp_and_missing_capsule() {
+        let zero_ttl = HibernationPolicy { idle_ttl_ms: 0, require_resume_handle: false, allow_capsule_fallback: true };
+
+        // Clock skew (`now_ms < idle_since_ms`) must NEVER allow hibernation even at ttl=0.
+        let skewed = evaluate_hibernation(&zero_ttl, &idle_candidate(), 500);
+        assert!(
+            matches!(
+                skewed,
+                HibernationDecision::Ineligible { ref reasons }
+                    if reasons == &[HibernationBlockReason::IdleTtlNotElapsed { remaining_ms: 1 }]
+            ),
+            "unexpected decision on clock skew: {skewed:?}"
+        );
+
+        // Missing both handle and capsule must NEVER return WakeStrategy::CapsuleImport.
+        let mut neither = idle_candidate();
+        neither.native_handle = None;
+        neither.has_capsule = false;
+        let dec = evaluate_hibernation(&zero_ttl, &neither, 2_000);
+        assert!(
+            matches!(
+                dec,
+                HibernationDecision::Ineligible { ref reasons }
+                    if reasons == &[HibernationBlockReason::MissingResumeHandle]
+            ),
+            "unexpected decision with neither handle nor capsule: {dec:?}"
+        );
     }
 }

@@ -666,22 +666,23 @@ impl RpcPeer {
                             }
                         }
                         let _guard = PermGuard(Arc::clone(&peer));
-                        let peer_for_hook = Arc::clone(&peer);
+                        let (request, tool_call_id, tool_call) = peer.build_permission_request(&params);
                         let timeout = peer.permission_timeout;
-                        let result = if peer.hook.is_async() {
-                            tokio::time::timeout(timeout, peer_for_hook.decide_permission_async(&params))
-                                .await
-                                .unwrap_or_else(|_| json!({ "outcome": { "outcome": "cancelled" } }))
+                        let chosen = if peer.hook.is_async() {
+                            tokio::time::timeout(timeout, peer.hook.decide_async(&request)).await.ok().flatten()
                         } else {
+                            let hook = Arc::clone(&peer.hook);
+                            let req_for_blocking = request.clone();
                             tokio::time::timeout(
                                 timeout,
-                                tokio::task::spawn_blocking(move || peer_for_hook.decide_permission(&params)),
+                                tokio::task::spawn_blocking(move || hook.decide(&req_for_blocking)),
                             )
                             .await
                             .ok()
                             .and_then(std::result::Result::ok)
-                            .unwrap_or_else(|| json!({ "outcome": { "outcome": "cancelled" } }))
+                            .flatten()
                         };
+                        let result = peer.finish_permission_decision(&request, tool_call_id, &tool_call, chosen);
                         let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
                         if let Err(err) = peer.write(&reply).await {
                             tracing::debug!(%err, "failed to answer permission request");
@@ -761,6 +762,13 @@ impl RpcPeer {
         )
     }
 
+    #[cfg(test)]
+    fn decide_permission(&self, params: &Value) -> Value {
+        let (request, tool_call_id, tool_call) = self.build_permission_request(params);
+        let chosen = self.hook.decide(&request);
+        self.finish_permission_decision(&request, tool_call_id, &tool_call, chosen)
+    }
+
     fn finish_permission_decision(
         &self,
         request: &PermissionRequest,
@@ -803,18 +811,6 @@ impl RpcPeer {
                 json!({ "outcome": { "outcome": "cancelled" } })
             }
         }
-    }
-
-    fn decide_permission(&self, params: &Value) -> Value {
-        let (request, tool_call_id, tool_call) = self.build_permission_request(params);
-        let chosen = self.hook.decide(&request);
-        self.finish_permission_decision(&request, tool_call_id, &tool_call, chosen)
-    }
-
-    async fn decide_permission_async(&self, params: &Value) -> Value {
-        let (request, tool_call_id, tool_call) = self.build_permission_request(params);
-        let chosen = self.hook.decide_async(&request).await;
-        self.finish_permission_decision(&request, tool_call_id, &tool_call, chosen)
     }
 
     fn apply_update(&self, params: &Value) {

@@ -9,7 +9,9 @@ use crate::handover::{ClaimedController, HandoverManifest, PtyHost, PtyId};
 use crate::protocol::{ClientFrame, FencedWriteFrame, ServerFrame, read_raw_frame, write_raw_frame};
 use crate::pty::PtySize;
 use crate::ring::StreamChunk;
-use crate::socket_takeover::{OwnedUnixListener, SocketTakeoverOutcome, TakeoverMode, atomic_socket_takeover};
+use crate::socket_takeover::{
+    OwnedUnixListener, SocketTakeoverOutcome, TakeoverMode, atomic_socket_takeover_with_probe,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,7 +37,7 @@ impl PtySocketServer {
         mode: TakeoverMode,
     ) -> PtyResult<Self> {
         let path = socket_path.into();
-        let owned = atomic_socket_takeover(&path, probe_timeout, mode).await?;
+        let owned = atomic_socket_takeover_with_probe(&path, probe_timeout, mode, true).await?;
         let outcome = owned.outcome();
         let (stop_tx, mut stop_rx) = watch::channel(false);
 
@@ -116,31 +118,76 @@ async fn serve_connection(mut stream: tokio::net::UnixStream, host: Arc<PtyHost>
             ClientFrame::Ping => {
                 send_server_frame(&mut stream, &ServerFrame::Ok { value: host.controller_epoch() }).await?;
             }
-            ClientFrame::Write { epoch, pty_id, bytes } => match host.write_raw(epoch, pty_id, &bytes) {
-                Ok(n) => send_server_frame(&mut stream, &ServerFrame::Ok { value: n as u64 }).await?,
-                Err(err) => send_server_frame(&mut stream, &ServerFrame::Error { message: err.to_string() }).await?,
-            },
-            ClientFrame::FencedWrite { epoch, frame } => match host.fenced_write(epoch, &frame) {
-                Ok(n) => send_server_frame(&mut stream, &ServerFrame::Ok { value: n as u64 }).await?,
-                Err(PtyError::ForegroundPgidMismatch { pty_id, expected, actual }) => {
-                    send_server_frame(&mut stream, &ServerFrame::FenceMismatch { pty_id, expected, actual }).await?;
+            ClientFrame::Write { epoch, pty_id, bytes } => {
+                let h = Arc::clone(&host);
+                let res = tokio::task::spawn_blocking(move || h.write_raw(epoch, pty_id, &bytes))
+                    .await
+                    .unwrap_or_else(|e| Err(PtyError::Protocol(format!("write task failed: {e}"))));
+                match res {
+                    Ok(n) => send_server_frame(&mut stream, &ServerFrame::Ok { value: n as u64 }).await?,
+                    Err(err) => {
+                        send_server_frame(&mut stream, &ServerFrame::Error { message: err.to_string() }).await?;
+                    }
                 }
-                Err(err) => send_server_frame(&mut stream, &ServerFrame::Error { message: err.to_string() }).await?,
-            },
-            ClientFrame::Resize { epoch, pty_id, size } => match host.resize(epoch, pty_id, size) {
-                Ok(()) => send_server_frame(&mut stream, &ServerFrame::Ok { value: 0 }).await?,
-                Err(err) => send_server_frame(&mut stream, &ServerFrame::Error { message: err.to_string() }).await?,
-            },
-            ClientFrame::QueryFgPgid { pty_id } => match host.foreground_pgid(pty_id) {
-                Ok(pgid) => send_server_frame(&mut stream, &ServerFrame::FgPgid { pgid }).await?,
-                Err(err) => send_server_frame(&mut stream, &ServerFrame::Error { message: err.to_string() }).await?,
-            },
-            ClientFrame::PrepareHandover => match host.prepare_handover() {
-                Ok(manifest) => send_server_frame(&mut stream, &ServerFrame::HandoverManifest(manifest)).await?,
-                Err(err) => send_server_frame(&mut stream, &ServerFrame::Error { message: err.to_string() }).await?,
-            },
+            }
+            ClientFrame::FencedWrite { epoch, frame } => {
+                let h = Arc::clone(&host);
+                let res = tokio::task::spawn_blocking(move || h.fenced_write(epoch, &frame))
+                    .await
+                    .unwrap_or_else(|e| Err(PtyError::Protocol(format!("fenced_write task failed: {e}"))));
+                match res {
+                    Ok(n) => send_server_frame(&mut stream, &ServerFrame::Ok { value: n as u64 }).await?,
+                    Err(PtyError::ForegroundPgidMismatch { pty_id, expected, actual }) => {
+                        send_server_frame(&mut stream, &ServerFrame::FenceMismatch { pty_id, expected, actual })
+                            .await?;
+                    }
+                    Err(err) => {
+                        send_server_frame(&mut stream, &ServerFrame::Error { message: err.to_string() }).await?;
+                    }
+                }
+            }
+            ClientFrame::Resize { epoch, pty_id, size } => {
+                let h = Arc::clone(&host);
+                let res = tokio::task::spawn_blocking(move || h.resize(epoch, pty_id, size))
+                    .await
+                    .unwrap_or_else(|e| Err(PtyError::Protocol(format!("resize task failed: {e}"))));
+                match res {
+                    Ok(()) => send_server_frame(&mut stream, &ServerFrame::Ok { value: 0 }).await?,
+                    Err(err) => {
+                        send_server_frame(&mut stream, &ServerFrame::Error { message: err.to_string() }).await?;
+                    }
+                }
+            }
+            ClientFrame::QueryFgPgid { pty_id } => {
+                let h = Arc::clone(&host);
+                let res = tokio::task::spawn_blocking(move || h.foreground_pgid(pty_id))
+                    .await
+                    .unwrap_or_else(|e| Err(PtyError::Protocol(format!("query_fg_pgid task failed: {e}"))));
+                match res {
+                    Ok(pgid) => send_server_frame(&mut stream, &ServerFrame::FgPgid { pgid }).await?,
+                    Err(err) => {
+                        send_server_frame(&mut stream, &ServerFrame::Error { message: err.to_string() }).await?;
+                    }
+                }
+            }
+            ClientFrame::PrepareHandover => {
+                let h = Arc::clone(&host);
+                let res = tokio::task::spawn_blocking(move || h.prepare_handover())
+                    .await
+                    .unwrap_or_else(|e| Err(PtyError::Protocol(format!("prepare_handover task failed: {e}"))));
+                match res {
+                    Ok(manifest) => send_server_frame(&mut stream, &ServerFrame::HandoverManifest(manifest)).await?,
+                    Err(err) => {
+                        send_server_frame(&mut stream, &ServerFrame::Error { message: err.to_string() }).await?;
+                    }
+                }
+            }
             ClientFrame::ClaimController { handover_token, controller_id } => {
-                match host.claim_controller(&handover_token, controller_id) {
+                let h = Arc::clone(&host);
+                let res = tokio::task::spawn_blocking(move || h.claim_controller(&handover_token, controller_id))
+                    .await
+                    .unwrap_or_else(|e| Err(PtyError::Protocol(format!("claim_controller task failed: {e}"))));
+                match res {
                     Ok(claimed) => send_server_frame(&mut stream, &ServerFrame::ControllerClaimed(claimed)).await?,
                     Err(err) => {
                         send_server_frame(&mut stream, &ServerFrame::Error { message: err.to_string() }).await?;
@@ -148,13 +195,55 @@ async fn serve_connection(mut stream: tokio::net::UnixStream, host: Arc<PtyHost>
                 }
             }
             ClientFrame::ResumeStream { epoch, pty_id, from_offset } => {
+                let mut epoch_rx = host.subscribe_epoch();
                 match host.resume_stream(epoch, pty_id, from_offset) {
                     Ok(mut reader) => {
-                        while let Some(chunk) = reader.next_chunk().await {
-                            send_server_frame(&mut stream, &ServerFrame::StreamChunk(chunk)).await?;
+                        const MAX_IPC_STREAM_CHUNK_BYTES: usize = 256 * 1024;
+                        loop {
+                            let current = *epoch_rx.borrow();
+                            if current != epoch {
+                                let msg = PtyError::StaleControllerEpoch { expected: current, got: epoch }.to_string();
+                                let _ = send_server_frame(&mut stream, &ServerFrame::Error { message: msg }).await;
+                                return Ok(());
+                            }
+                            let maybe_chunk = tokio::select! {
+                                biased;
+                                changed = epoch_rx.changed() => {
+                                    if changed.is_err() || *epoch_rx.borrow() != epoch {
+                                        let current = *epoch_rx.borrow();
+                                        let msg = PtyError::StaleControllerEpoch { expected: current, got: epoch }
+                                            .to_string();
+                                        let _ = send_server_frame(&mut stream, &ServerFrame::Error { message: msg })
+                                            .await;
+                                        return Ok(());
+                                    }
+                                    continue;
+                                }
+                                chunk = reader.next_chunk() => chunk,
+                            };
+                            let Some(chunk) = maybe_chunk else {
+                                send_server_frame(&mut stream, &ServerFrame::StreamEof).await?;
+                                return Ok(());
+                            };
+                            if chunk.data.len() <= MAX_IPC_STREAM_CHUNK_BYTES {
+                                send_server_frame(&mut stream, &ServerFrame::StreamChunk(chunk)).await?;
+                            } else {
+                                let mut offset = chunk.start_offset;
+                                let mut first = true;
+                                for part in chunk.data.chunks(MAX_IPC_STREAM_CHUNK_BYTES) {
+                                    let end = offset.saturating_add(part.len() as u64);
+                                    let sub = StreamChunk {
+                                        start_offset: offset,
+                                        end_offset: end,
+                                        dropped_bytes: if first { chunk.dropped_bytes } else { 0 },
+                                        data: part.to_vec(),
+                                    };
+                                    first = false;
+                                    offset = end;
+                                    send_server_frame(&mut stream, &ServerFrame::StreamChunk(sub)).await?;
+                                }
+                            }
                         }
-                        send_server_frame(&mut stream, &ServerFrame::StreamEof).await?;
-                        return Ok(());
                     }
                     Err(err) => {
                         send_server_frame(&mut stream, &ServerFrame::Error { message: err.to_string() }).await?;
@@ -219,6 +308,16 @@ impl PtySocketClient {
             ServerFrame::FgPgid { pgid } => Ok(pgid),
             ServerFrame::Error { message } => Err(PtyError::Protocol(message)),
             other => Err(PtyError::Protocol(format!("unexpected fg_pgid response: {other:?}"))),
+        }
+    }
+
+    /// Send `CMD_WRITE` (unfenced raw input) over the wire.
+    #[cfg(unix)]
+    pub async fn write_raw(&mut self, epoch: u64, pty_id: PtyId, bytes: impl Into<Vec<u8>>) -> PtyResult<usize> {
+        match self.roundtrip(&ClientFrame::Write { epoch, pty_id, bytes: bytes.into() }).await? {
+            ServerFrame::Ok { value } => Ok(value as usize),
+            ServerFrame::Error { message } => Err(PtyError::Protocol(message)),
+            other => Err(PtyError::Protocol(format!("unexpected write_raw response: {other:?}"))),
         }
     }
 

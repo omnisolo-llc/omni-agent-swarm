@@ -34,8 +34,9 @@ pub use protocol::{
     PROTOCOL_VERSION, RESP_CONTROLLER_CLAIMED, RESP_ERROR, RESP_FENCE_MISMATCH, RESP_FG_PGID, RESP_HANDOVER_MANIFEST,
     RESP_OK, RESP_STREAM_CHUNK, RESP_STREAM_EOF, ServerFrame,
 };
-pub use pty::{NativePty, PtySize, PtySpawnConfig};
+pub use pty::{NativePty, PtySize, PtySpawnConfig, WindowsConPtyFenceBackend, fenced_write_via_backend};
 pub use ring::{DEFAULT_RING_CAPACITY_BYTES, PtyRingBuffer, PtyStreamReader, StreamChunk};
 pub use socket_takeover::{
-    OwnedUnixListener, SocketTakeoverOutcome, TakeoverMode, atomic_socket_takeover, probe_socket_alive,
+    OwnedUnixListener, SocketTakeoverOutcome, TakeoverMode, atomic_socket_takeover, atomic_socket_takeover_with_probe,
+    probe_socket_alive,
 };

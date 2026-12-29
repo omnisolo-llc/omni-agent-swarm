@@ -296,8 +296,11 @@ impl UsageLedger {
     }
 
     /// Restore committed budgets, spend, tokens, and task counts from a
-    /// persisted [`LedgerPersistenceSnapshot`].
+    /// persisted [`LedgerPersistenceSnapshot`]. Ignores unsupported schema versions.
     pub fn restore_persistence_snapshot(&self, snapshot: &LedgerPersistenceSnapshot) {
+        if snapshot.version != 1 {
+            return;
+        }
         let mut inner = self.inner.lock();
         inner.scopes.clear();
         inner.outstanding.clear();

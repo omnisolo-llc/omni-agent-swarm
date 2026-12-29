@@ -96,6 +96,42 @@ pub trait ForegroundFenceInspector: Send + Sync + std::fmt::Debug {
     fn foreground_pgid(&self) -> PtyResult<i32>;
 }
 
+/// Windows ConPTY + Job-object fence adapter contract.
+///
+/// On Windows, foreground process-group fencing maps to the active console
+/// process list (`GetConsoleProcessList`) / Job Object leader PID attached
+/// to the pseudo-console (`HPCON`). Exposed cross-platform so callers and
+/// tests can exercise the exact fencing contract on any host OS.
+pub trait WindowsConPtyFenceBackend: Send + Sync + std::fmt::Debug {
+    /// Query the current foreground job/process leader PID attached to `pty_id`.
+    fn query_foreground_job_pid(&self, pty_id: PtyId) -> PtyResult<i32>;
+    /// Write bytes into the ConPTY input pipe after fence verification succeeds.
+    fn write_bytes(&self, pty_id: PtyId, bytes: &[u8]) -> PtyResult<usize>;
+    /// Resize the pseudo-console (`ResizePseudoConsole`).
+    fn resize(&self, _pty_id: PtyId, _size: PtySize) -> PtyResult<()> {
+        Ok(())
+    }
+}
+
+/// Execute `CMD_FENCED_WRITE` against a [`WindowsConPtyFenceBackend`], enforcing
+/// non-positive fence rejection and exact foreground job PID matching before
+/// writing a single byte.
+pub fn fenced_write_via_backend(
+    pty_id: PtyId,
+    expected_fg_pgid: i32,
+    bytes: &[u8],
+    backend: &dyn WindowsConPtyFenceBackend,
+) -> PtyResult<usize> {
+    if expected_fg_pgid <= 0 {
+        return Err(PtyError::InvalidFencePgid(expected_fg_pgid));
+    }
+    let actual = backend.query_foreground_job_pid(pty_id)?;
+    if actual != expected_fg_pgid {
+        return Err(PtyError::ForegroundPgidMismatch { pty_id, expected: expected_fg_pgid, actual });
+    }
+    backend.write_bytes(pty_id, bytes)
+}
+
 /// A live native PTY owning a child process, a bounded output ring buffer, and
 /// kernel foreground process-group write fencing.
 pub struct NativePty {
@@ -105,11 +141,15 @@ pub struct NativePty {
     ring: PtyRingBuffer,
     alive: Arc<AtomicBool>,
     #[cfg(unix)]
+    stop_reader: Arc<AtomicBool>,
+    #[cfg(unix)]
     master_write: Mutex<Option<std::os::fd::OwnedFd>>,
     #[cfg(unix)]
     child: Mutex<Option<std::process::Child>>,
     #[cfg(unix)]
     reader_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    #[cfg(not(unix))]
+    backend: Mutex<Option<Arc<dyn WindowsConPtyFenceBackend>>>,
 }
 
 impl std::fmt::Debug for NativePty {
@@ -200,6 +240,17 @@ mod unix_impl {
         Ok(())
     }
 
+    fn set_nonblock(fd: libc::c_int) -> io::Result<()> {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     fn open_pty_pair(size: PtySize) -> io::Result<(OwnedFd, OwnedFd)> {
         let master_raw = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
         if master_raw < 0 {
@@ -207,6 +258,7 @@ mod unix_impl {
         }
         let master = unsafe { OwnedFd::from_raw_fd(master_raw) };
         set_cloexec(master.as_raw_fd())?;
+        set_nonblock(master.as_raw_fd())?;
 
         if unsafe { libc::grantpt(master.as_raw_fd()) } != 0 {
             return Err(io::Error::last_os_error());
@@ -256,12 +308,38 @@ mod unix_impl {
         Ok(unsafe { OwnedFd::from_raw_fd(duped) })
     }
 
+    const PTY_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
     fn write_all_fd(fd: libc::c_int, mut bytes: &[u8]) -> io::Result<()> {
+        let deadline = std::time::Instant::now() + PTY_WRITE_TIMEOUT;
         while !bytes.is_empty() {
             let n = unsafe { libc::write(fd, bytes.as_ptr().cast::<libc::c_void>(), bytes.len()) };
             if n < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "PTY master write timed out (child not draining input)",
+                        ));
+                    }
+                    let timeout_ms = i32::try_from(remaining.as_millis().min(50)).unwrap_or(50).max(1);
+                    let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+                    let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                    if ready < 0 {
+                        let poll_err = io::Error::last_os_error();
+                        if poll_err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(poll_err);
+                    }
+                    if ready > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "PTY master closed during write"));
+                    }
                     continue;
                 }
                 return Err(err);
@@ -309,6 +387,10 @@ mod unix_impl {
                         if libc::dup2(slave_fd, target) < 0 {
                             return Err(io::Error::last_os_error());
                         }
+                        // `dup2(fd, fd)` is a no-op and preserves `FD_CLOEXEC`; clear it explicitly.
+                        if libc::fcntl(target, libc::F_SETFD, 0) < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
                     }
                     if slave_fd > 2 {
                         libc::close(slave_fd);
@@ -328,8 +410,10 @@ mod unix_impl {
 
             let ring = PtyRingBuffer::new(cfg.ring_capacity_bytes);
             let alive = Arc::new(AtomicBool::new(true));
+            let stop_reader = Arc::new(AtomicBool::new(false));
             let reader_ring = ring.clone();
             let reader_alive = Arc::clone(&alive);
+            let reader_stop = Arc::clone(&stop_reader);
 
             let reader_thread = std::thread::Builder::new()
                 .name(format!("agent-swarm-pty-{pty_id}"))
@@ -337,17 +421,41 @@ mod unix_impl {
                     let fd = master_read.as_raw_fd();
                     let mut buf = [0u8; 16 * 1024];
                     loop {
-                        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
-                        if n > 0 {
-                            reader_ring.push(&buf[..n as usize]);
-                        } else if n == 0 {
-                            break;
-                        } else {
+                        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                        let ready = unsafe { libc::poll(&mut pfd, 1, 25) };
+                        if ready < 0 {
                             let err = io::Error::last_os_error();
                             if err.kind() == io::ErrorKind::Interrupted {
                                 continue;
                             }
-                            // On Linux, `EIO` indicates all slave descriptors have closed.
+                            break;
+                        }
+                        if ready == 0 {
+                            if reader_stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            continue;
+                        }
+                        if (pfd.revents & libc::POLLIN) != 0 {
+                            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+                            if n > 0 {
+                                reader_ring.push(&buf[..n as usize]);
+                                continue;
+                            } else if n == 0 {
+                                break;
+                            } else {
+                                let err = io::Error::last_os_error();
+                                if err.kind() == io::ErrorKind::Interrupted || err.kind() == io::ErrorKind::WouldBlock {
+                                    continue;
+                                }
+                                // On Linux, `EIO` indicates all slave descriptors have closed.
+                                break;
+                            }
+                        }
+                        if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                            break;
+                        }
+                        if reader_stop.load(Ordering::Acquire) {
                             break;
                         }
                     }
@@ -363,6 +471,7 @@ mod unix_impl {
                 size: Mutex::new(cfg.size),
                 ring,
                 alive,
+                stop_reader,
                 master_write: Mutex::new(Some(master)),
                 child: Mutex::new(Some(child)),
                 reader_thread: Mutex::new(Some(reader_thread)),
@@ -426,34 +535,40 @@ mod unix_impl {
         /// Terminate the child's process group and wait for cleanup.
         pub fn terminate(&self) {
             self.alive.store(false, Ordering::Release);
-            let pgid = -(self.child_pid as libc::pid_t);
-            if pgid < 0 {
-                unsafe {
-                    libc::kill(pgid, libc::SIGTERM);
-                }
-            }
             if let Some(mut child) = self.child.lock().take() {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(_)) => break,
-                        Ok(None) if std::time::Instant::now() < deadline => {
-                            std::thread::sleep(std::time::Duration::from_millis(10));
+                // Only signal the child's process group if the child has NOT already
+                // been reaped (prevents sending SIGTERM/SIGKILL to a recycled PGID).
+                let already_exited = matches!(child.try_wait(), Ok(Some(_)));
+                if !already_exited {
+                    let pgid = -(self.child_pid as libc::pid_t);
+                    if pgid < 0 {
+                        unsafe {
+                            libc::kill(pgid, libc::SIGTERM);
                         }
-                        _ => {
-                            if pgid < 0 {
-                                unsafe {
-                                    libc::kill(pgid, libc::SIGKILL);
-                                }
+                    }
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) => break,
+                            Ok(None) if std::time::Instant::now() < deadline => {
+                                std::thread::sleep(std::time::Duration::from_millis(10));
                             }
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break;
+                            _ => {
+                                if pgid < 0 {
+                                    unsafe {
+                                        libc::kill(pgid, libc::SIGKILL);
+                                    }
+                                }
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break;
+                            }
                         }
                     }
                 }
             }
             let _ = self.master_write.lock().take();
+            self.stop_reader.store(true, Ordering::Release);
             if let Some(handle) = self.reader_thread.lock().take() {
                 let _ = handle.join();
             }
@@ -478,42 +593,59 @@ mod unix_impl {
 mod non_unix_impl {
     use super::*;
 
-    /// Windows ConPTY + Job-object fence adapter contract.
-    ///
-    /// On Windows, foreground process-group fencing maps to the active console
-    /// process list (`GetConsoleProcessList`) / Job Object leader PID attached
-    /// to the pseudo-console (`HPCON`).
-    pub trait WindowsConPtyFenceBackend: Send + Sync + std::fmt::Debug {
-        fn query_foreground_job_pid(&self, pty_id: PtyId) -> PtyResult<i32>;
-        fn write_bytes(&self, pty_id: PtyId, bytes: &[u8]) -> PtyResult<usize>;
-    }
-
     impl NativePty {
+        /// Attach an explicit Windows ConPTY/Job-object backend to a [`NativePty`].
+        #[must_use]
+        pub fn from_windows_backend(
+            pty_id: PtyId,
+            child_pid: u32,
+            size: PtySize,
+            ring_capacity_bytes: usize,
+            backend: Arc<dyn WindowsConPtyFenceBackend>,
+        ) -> Self {
+            Self {
+                pty_id,
+                child_pid,
+                size: Mutex::new(size),
+                ring: PtyRingBuffer::new(ring_capacity_bytes),
+                alive: Arc::new(AtomicBool::new(true)),
+                backend: Mutex::new(Some(backend)),
+            }
+        }
+
         pub fn spawn(_pty_id: PtyId, _cfg: &PtySpawnConfig) -> PtyResult<Self> {
             Err(PtyError::UnsupportedPlatform("native Unix PTY spawn requires a Unix target or ConPTY backend"))
         }
 
         pub fn foreground_pgid(&self) -> PtyResult<i32> {
-            Err(PtyError::UnsupportedPlatform("tcgetpgrp requires Unix or a Windows ConPTY backend"))
+            let guard = self.backend.lock();
+            let backend = guard.as_ref().ok_or(PtyError::AlreadyClosed(self.pty_id))?;
+            backend.query_foreground_job_pid(self.pty_id)
         }
 
-        pub fn fenced_write(&self, expected_fg_pgid: i32, _bytes: &[u8]) -> PtyResult<usize> {
-            if expected_fg_pgid <= 0 {
-                return Err(PtyError::InvalidFencePgid(expected_fg_pgid));
-            }
-            Err(PtyError::UnsupportedPlatform("fenced_write requires Unix or a Windows ConPTY backend"))
+        pub fn fenced_write(&self, expected_fg_pgid: i32, bytes: &[u8]) -> PtyResult<usize> {
+            let guard = self.backend.lock();
+            let backend = guard.as_ref().ok_or(PtyError::AlreadyClosed(self.pty_id))?;
+            fenced_write_via_backend(self.pty_id, expected_fg_pgid, bytes, backend.as_ref())
         }
 
-        pub fn write_raw(&self, _bytes: &[u8]) -> PtyResult<usize> {
-            Err(PtyError::UnsupportedPlatform("write_raw requires Unix or a Windows ConPTY backend"))
+        pub fn write_raw(&self, bytes: &[u8]) -> PtyResult<usize> {
+            let guard = self.backend.lock();
+            let backend = guard.as_ref().ok_or(PtyError::AlreadyClosed(self.pty_id))?;
+            backend.write_bytes(self.pty_id, bytes)
         }
 
-        pub fn resize(&self, _size: PtySize) -> PtyResult<()> {
-            Err(PtyError::UnsupportedPlatform("resize requires Unix or a Windows ConPTY backend"))
+        pub fn resize(&self, size: PtySize) -> PtyResult<()> {
+            let guard = self.backend.lock();
+            let backend = guard.as_ref().ok_or(PtyError::AlreadyClosed(self.pty_id))?;
+            backend.resize(self.pty_id, size)?;
+            *self.size.lock() = size;
+            Ok(())
         }
 
         pub fn terminate(&self) {
             self.alive.store(false, Ordering::Release);
+            let _ = self.backend.lock().take();
             self.ring.close();
         }
     }
@@ -521,6 +653,12 @@ mod non_unix_impl {
     impl ForegroundFenceInspector for NativePty {
         fn foreground_pgid(&self) -> PtyResult<i32> {
             NativePty::foreground_pgid(self)
+        }
+    }
+
+    impl Drop for NativePty {
+        fn drop(&mut self) {
+            self.terminate();
         }
     }
 }

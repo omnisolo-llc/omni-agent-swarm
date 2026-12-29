@@ -695,6 +695,7 @@ struct SwapRule {
 
 #[derive(Debug)]
 struct Inner {
+    local_addr: SocketAddr,
     policy: EgressPolicy,
     surrogates: parking_lot::RwLock<Vec<SwapRule>>,
     auth_tokens: parking_lot::RwLock<Vec<String>>,
@@ -823,6 +824,7 @@ impl SentinelProxy {
         let reals: Vec<Vec<u8>> = cfg.surrogates.values().map(|r| r.as_bytes().to_vec()).collect();
         let auth_enforced = !cfg.proxy_auth_tokens.is_empty();
         let inner = Arc::new(Inner {
+            local_addr,
             policy: cfg.policy(),
             surrogates: parking_lot::RwLock::new(
                 cfg.surrogates
