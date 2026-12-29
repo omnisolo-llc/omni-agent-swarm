@@ -889,3 +889,135 @@ async fn versioned_ledger_and_auth_pool_snapshots_roundtrip_across_sqlite_restar
 
     orch2.shutdown(Duration::from_secs(2)).await;
 }
+
+#[tokio::test]
+async fn hitl_question_answer_and_cancelled_permission_unblock_hibernation() {
+    use agent_swarm_harnesses::driver::{PermissionOption, PermissionRequest};
+    use agent_swarm_harnesses::{HibernationBlockReason, HibernationDecision};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let orch = build_mock_orchestrator(
+        &state_dir,
+        Arc::new(AuthPool::new(PoolStrategy::default(), vec![])),
+        Arc::new(UsageLedger::new()),
+        |cfg| {
+            cfg.session_idle_ttl_ms = 25;
+        },
+    );
+
+    let req = TaskRequest::new(HarnessKind::Custom("echo".into()), "hello").with_policy(SessionPolicy::fresh_session());
+    let res = orch.run(req).await.unwrap();
+    let sid = res.session_id.clone();
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // 1. Asking a human question blocks hibernation; answering it MUST clear
+    //    `awaiting_question_answer` and unblock hibernation automatically.
+    let (gate, rx) = orch.hitl_broker().ask_human(None, &sid, "question", "Ship?", vec!["yes".into()]).unwrap();
+    drop(rx);
+    match orch.evaluate_session_hibernation(&sid, now_ms()).expect("live session") {
+        HibernationDecision::Ineligible { reasons } => {
+            assert!(
+                reasons.iter().any(|r| matches!(r, HibernationBlockReason::NotIdleDone { .. })),
+                "expected NotIdleDone while awaiting answer, got {reasons:?}"
+            );
+        }
+        other => panic!("expected Ineligible while question open, got {other:?}"),
+    }
+    orch.hitl_broker().answer_question(&gate.gate_id, json!("yes"), "human_ui").unwrap();
+    assert!(
+        orch.evaluate_session_hibernation(&sid, now_ms()).expect("live session").is_eligible(),
+        "answering open question must clear awaiting_question_answer and unblock hibernation"
+    );
+
+    // 2. Dropping a timed-out async `HitlPermissionHook::decide_async` future MUST clear
+    //    `SessionEntry.awaiting_permission` via PermissionDecision event and NOT wedge attention in RunningTool.
+    let hook = orch.hitl_broker().permission_hook(None, None, None);
+    let perm_req = PermissionRequest {
+        session_id: sid.clone(),
+        tool: "shell".into(),
+        options: vec![
+            PermissionOption { option_id: "allow".into(), kind: "allow_once".into(), name: "Allow".into() },
+            PermissionOption { option_id: "deny".into(), kind: "reject_once".into(), name: "Deny".into() },
+        ],
+        raw: json!({"command": "echo hi"}),
+    };
+    let timed_out = tokio::time::timeout(Duration::from_millis(20), hook.decide_async(&perm_req)).await;
+    assert!(timed_out.is_err());
+    assert_eq!(
+        orch.hitl_broker().attention_state(&sid),
+        agent_swarm_core::SessionAttentionState::Thinking,
+        "cancelled permission waiter must not leave attention in RunningTool"
+    );
+    // Simulate turn completion resetting attention to Completed; awaiting_permission MUST already be false.
+    orch.hitl_broker().set_attention_state(&sid, agent_swarm_core::SessionAttentionState::Completed);
+    assert!(
+        orch.evaluate_session_hibernation(&sid, now_ms()).expect("live session").is_eligible(),
+        "dropped async permission waiter must clear SessionEntry.awaiting_permission"
+    );
+    let m = orch.run_maintenance().await.unwrap();
+    assert_eq!(m.idle_evicted, 1, "unblocked idle session must be hibernated");
+
+    orch.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn sentinel_advertise_url_matches_absolute_form_provider_route() {
+    use agent_swarm_sandbox::{Cidr, ProviderRoute};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let real_secret = "sk-live-canary-advertise-url-route-secret-5544";
+    let upstream_task = tokio::spawn(async move {
+        let (mut sock, _) = upstream.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = sock.read(&mut buf).await.unwrap();
+        let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let body = format!("echoed={real_secret}");
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        req_text
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let slot = AuthSlot::new("slot-adv", "custom:echo", "acct@example.test", PayerMode::ByokApi)
+        .with_env("OPENAI_API_KEY", real_secret);
+    let pool = Arc::new(AuthPool::new(PoolStrategy::default(), vec![slot]));
+
+    let bind_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen_addr = bind_probe.local_addr().unwrap();
+    drop(bind_probe);
+
+    let orch = build_mock_orchestrator(&state_dir, pool, Arc::new(UsageLedger::new()), |cfg| {
+        cfg.sentinel.enabled = true;
+        cfg.sentinel.listen = listen_addr;
+        cfg.sentinel.advertise_url = Some("http://agent-swarmd:3128".into());
+        cfg.sentinel.provider_routes.push(ProviderRoute::new("/custom-llm", format!("http://{upstream_addr}")));
+        cfg.sentinel.allow_private_for_tests.push("127.0.0.1/32".parse::<Cidr>().unwrap());
+        cfg.sentinel.surrogate_hosts.insert("OPENAI_API_KEY".into(), vec!["127.0.0.1".into()]);
+    });
+
+    assert_eq!(orch.sentinel_provider_base_url("/custom-llm").as_deref(), Some("http://agent-swarmd:3128/custom-llm"));
+
+    // Send an absolute-form proxy request targeting the advertised URL directly to the listening socket.
+    let mut stream = tokio::net::TcpStream::connect(listen_addr).await.unwrap();
+    let req = "GET http://agent-swarmd:3128/custom-llm/v1/models HTTP/1.1\r\nHost: agent-swarmd:3128\r\nConnection: close\r\n\r\n";
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).await.unwrap();
+    let resp = String::from_utf8_lossy(&out);
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "advertised absolute-form provider route failed: {resp}");
+    assert!(!resp.contains(real_secret), "real secret must be masked: {resp}");
+
+    let seen = upstream_task.await.unwrap();
+    assert!(seen.starts_with("GET /v1/models HTTP/1.1\r\n"), "prefix must be stripped: {seen}");
+
+    orch.shutdown(Duration::from_secs(2)).await;
+}

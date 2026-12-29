@@ -208,6 +208,19 @@ pub(crate) async fn resolve_permission(
             "only an authenticated HumanUi caller may approve permissions or present actor_kind=human_ui",
         ));
     }
+    if caller.tenant().is_some() {
+        let sid = state.orchestrator.hitl_broker().pending_permission_session_id(&request_id).ok_or_else(|| {
+            NegotiatedError(
+                fmt,
+                crate::ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "PERMISSION_NOT_FOUND",
+                    format!("pending permission `{request_id}` not found"),
+                ),
+            )
+        })?;
+        ensure_session_tenant(&state, fmt, &sid, &caller)?;
+    }
     let actor = match actor_norm.as_str() {
         "human_ui" => ApprovalActor::HumanUi { ui_nonce: ui_nonce.unwrap_or_default() },
         "coordinator" => ApprovalActor::Coordinator { coordinator_id: coordinator_id.unwrap_or_default() },

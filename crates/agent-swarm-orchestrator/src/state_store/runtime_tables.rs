@@ -313,7 +313,7 @@ impl OrchestratorStateStore {
                      input_tokens, output_tokens, cached_input_tokens, tasks, updated_at_ms) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
                      ON CONFLICT(tenant, payer) DO UPDATE SET \
-                     budget_micro_usd = COALESCE(excluded.budget_micro_usd, usage_ledger.budget_micro_usd), \
+                     budget_micro_usd = excluded.budget_micro_usd, \
                      spent_micro_usd = excluded.spent_micro_usd, \
                      input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens, \
                      cached_input_tokens = excluded.cached_input_tokens, tasks = excluded.tasks, \
@@ -449,7 +449,7 @@ impl OrchestratorStateStore {
                      input_tokens, output_tokens, cached_input_tokens, tasks, updated_at_ms) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
                      ON CONFLICT(tenant, payer) DO UPDATE SET \
-                     budget_micro_usd = COALESCE(excluded.budget_micro_usd, usage_ledger.budget_micro_usd), \
+                     budget_micro_usd = excluded.budget_micro_usd, \
                      spent_micro_usd = excluded.spent_micro_usd, \
                      input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens, \
                      cached_input_tokens = excluded.cached_input_tokens, tasks = excluded.tasks, \
