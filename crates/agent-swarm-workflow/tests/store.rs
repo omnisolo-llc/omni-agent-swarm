@@ -287,5 +287,9 @@ fn depth_cap_four_circuit_breaker_three_and_proof_based_abandon() {
         )
         .unwrap();
     assert_eq!(destroyed.lifecycle_phase, SlotLifecyclePhase::Destroyed);
+    assert_eq!(destroyed.status, TaskStatus::Pending, "proven destruction unlocks safe re-claim");
+    let reclaimed = store.claim_next_ready("w3", 1_000, 5_004).unwrap().expect("reclaimable after ExitConfirmed");
+    assert_eq!(reclaimed.task_id, "t-ab");
+    assert_eq!(reclaimed.attempt, 2);
     assert_eq!(store.list_tasks_for_plan("safe-plan").unwrap().len(), 2);
 }

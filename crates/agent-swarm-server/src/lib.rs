@@ -124,6 +124,13 @@ impl CallerScope {
             Self::Admin | Self::DataPlane | Self::HumanUi | Self::SandboxedAgent(_) => None,
         }
     }
+
+    pub(crate) fn sandboxed_agent(&self) -> Option<&str> {
+        match self {
+            Self::SandboxedAgent(a) => Some(a.as_str()),
+            Self::Admin | Self::DataPlane | Self::Tenant(_) | Self::HumanUi => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -140,6 +147,18 @@ pub(crate) struct ServerState {
     require_explicit_admin_token: bool,
     pub(crate) shutdown: watch::Receiver<bool>,
     _shutdown_tx: Option<Arc<watch::Sender<bool>>>,
+}
+
+impl ServerState {
+    /// Returns `true` ONLY when `caller` is permitted to exercise `HumanUi`
+    /// capabilities (receiving `ui_nonce` and approving pending HITL permissions).
+    pub(crate) fn can_act_as_human_ui(&self, caller: &CallerScope) -> bool {
+        match caller {
+            CallerScope::HumanUi => true,
+            CallerScope::Admin => self.human_ui_token.is_none(),
+            CallerScope::DataPlane | CallerScope::Tenant(_) | CallerScope::SandboxedAgent(_) => false,
+        }
+    }
 }
 
 /// Wire encoding negotiated per request/response.

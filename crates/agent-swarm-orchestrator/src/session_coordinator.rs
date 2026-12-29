@@ -5,9 +5,9 @@
 use crate::state_store::{OrchestratorStateStore, PersistedDispatchRow};
 use crate::worktree_provisioner::WorktreeProvisioner;
 use agent_swarm_core::{
-    CheckpointState, DEFAULT_MAX_NESTED_SPAWN_DEPTH, DispatchSafetyState, FenceToken, ForkOptions, LivenessProof,
-    ReleasePolicy, Result, SessionCheckpoint, SessionCheckpointStore, SessionId, SlotLifecyclePhase, SwarmError,
-    now_ms, plan_fork_checkpoint, trace_ancestry,
+    CheckpointState, DEFAULT_MAX_NESTED_SPAWN_DEPTH, DispatchOutcome, DispatchSafetyState, FenceToken, ForkOptions,
+    LivenessProof, ReleasePolicy, Result, SessionCheckpoint, SessionCheckpointStore, SessionId, SlotLifecyclePhase,
+    SwarmError, now_ms, plan_fork_checkpoint, trace_ancestry,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -253,8 +253,8 @@ impl SessionCoordinator {
         })
     }
 
-    /// Record confirmed OS/container/MicroVM exit (`Destroyed`). Fails closed on
-    /// silence, timeout, or `Unverifiable`.
+    /// Confirm destruction of a dispatch's OS/container/MicroVM exit (`Destroyed`).
+    /// Fails closed on silence, timeout, or `Unverifiable`.
     pub fn confirm_destroyed(&self, dispatch_id: &str, proof: LivenessProof) -> Result<DispatchSafetyState> {
         let mut st = self
             .get_dispatch(dispatch_id)?
@@ -263,6 +263,39 @@ impl SessionCoordinator {
         self.store.upsert_dispatch(&PersistedDispatchRow::from(&st))?;
         self.dispatches.lock().insert(dispatch_id.to_owned(), st.clone());
         Ok(st)
+    }
+
+    /// Transition an active dispatch `Active -> Settled -> Ended` (dormant and
+    /// safely reopenable for follow-up dispatches on the same session).
+    pub fn settle_and_end_dispatch(
+        &self,
+        dispatch_id: &str,
+        outcome: DispatchOutcome,
+    ) -> Result<Option<DispatchSafetyState>> {
+        let Some(mut st) = self.get_dispatch(dispatch_id)? else {
+            return Ok(None);
+        };
+        if st.phase.state == SlotLifecyclePhase::Active {
+            st.settle(outcome).map_err(|e| SwarmError::InvalidRequest(e.to_string()))?;
+            let _ = st.end_reopenable();
+            self.store.upsert_dispatch(&PersistedDispatchRow::from(&st))?;
+            self.dispatches.lock().insert(dispatch_id.to_owned(), st.clone());
+        }
+        Ok(Some(st))
+    }
+
+    /// Record `StopUnknown` on an active/settled dispatch after silence or timeout
+    /// without claiming process destruction.
+    pub fn mark_stop_unknown(&self, dispatch_id: &str, proof: LivenessProof) -> Result<Option<DispatchSafetyState>> {
+        let Some(mut st) = self.get_dispatch(dispatch_id)? else {
+            return Ok(None);
+        };
+        if st.phase.state != SlotLifecyclePhase::Destroyed {
+            st.record_stop_unknown(proof).map_err(|e| SwarmError::InvalidRequest(e.to_string()))?;
+            self.store.upsert_dispatch(&PersistedDispatchRow::from(&st))?;
+            self.dispatches.lock().insert(dispatch_id.to_owned(), st.clone());
+        }
+        Ok(Some(st))
     }
 
     /// `ReleaseSlot`: archives trajectory/output before teardown and deletes an

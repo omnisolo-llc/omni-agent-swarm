@@ -184,22 +184,45 @@ impl SwarmMcpBridge {
         ])
     }
 
-    fn default_board_topic(scope: &SessionMcpScope, args: &Value) -> String {
-        args.get("topic")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("run:{}:board", scope.run_id))
+    fn scoped_board_topic(scope: &SessionMcpScope, args: &Value) -> std::result::Result<String, (i64, String)> {
+        let default_topic = format!("run:{}:board", scope.run_id);
+        let prefix = format!("run:{}:", scope.run_id);
+        match args.get("topic").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            None => Ok(default_topic),
+            Some(topic) => {
+                if topic.bytes().any(|b| b.is_ascii_control()) || topic.contains("..") {
+                    return Err((-32602, "invalid board topic".to_owned()));
+                }
+                if topic == default_topic || topic.starts_with(&prefix) {
+                    Ok(topic.to_owned())
+                } else {
+                    Err((
+                        -32003,
+                        format!("SCOPE_VIOLATION: topic `{topic}` escapes session run scope `{}`", scope.run_id),
+                    ))
+                }
+            }
+        }
     }
 
-    fn default_memory_ns(scope: &SessionMcpScope, args: &Value) -> String {
-        args.get("namespace")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| scope.run_id.clone())
+    fn scoped_memory_ns(scope: &SessionMcpScope, args: &Value) -> std::result::Result<String, (i64, String)> {
+        let prefix = format!("{}:", scope.run_id);
+        match args.get("namespace").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            None => Ok(scope.run_id.clone()),
+            Some(ns) => {
+                if ns.bytes().any(|b| b.is_ascii_control()) || ns.contains("..") {
+                    return Err((-32602, "invalid memory namespace".to_owned()));
+                }
+                if ns == scope.run_id || ns.starts_with(&prefix) {
+                    Ok(ns.to_owned())
+                } else {
+                    Err((
+                        -32003,
+                        format!("SCOPE_VIOLATION: namespace `{ns}` escapes session run scope `{}`", scope.run_id),
+                    ))
+                }
+            }
+        }
     }
 
     fn call_tool(
@@ -216,7 +239,7 @@ impl SwarmMcpBridge {
         }
         match name {
             "swarm_board_post" => {
-                let topic = Self::default_board_topic(scope, args);
+                let topic = Self::scoped_board_topic(scope, args)?;
                 let kind = args
                     .get("kind")
                     .and_then(Value::as_str)
@@ -230,7 +253,7 @@ impl SwarmMcpBridge {
                 Ok(serde_json::to_value(ev).unwrap_or(Value::Null))
             }
             "swarm_board_read" => {
-                let topic = Self::default_board_topic(scope, args);
+                let topic = Self::scoped_board_topic(scope, args)?;
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50).min(256) as usize;
                 let events = self.dag_runner.read_board(&topic, limit);
                 Ok(json!({ "topic": topic, "messages": events }))
@@ -345,14 +368,14 @@ impl SwarmMcpBridge {
                 Ok(serde_json::to_value(gate).unwrap_or(Value::Null))
             }
             "swarm_memory_query" => {
-                let ns = Self::default_memory_ns(scope, args);
+                let ns = Self::scoped_memory_ns(scope, args)?;
                 let query = args.get("query").and_then(Value::as_str).unwrap_or("");
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
                 let hits = self.dag_runner.query_memory(&ns, query, limit).map_err(|e| (-32000, e.to_string()))?;
                 Ok(json!({ "namespace": ns, "hits": hits }))
             }
             "swarm_memory_propose" => {
-                let ns = Self::default_memory_ns(scope, args);
+                let ns = Self::scoped_memory_ns(scope, args)?;
                 let key = args
                     .get("key")
                     .and_then(Value::as_str)

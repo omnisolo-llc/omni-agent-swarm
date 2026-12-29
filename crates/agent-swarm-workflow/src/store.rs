@@ -678,12 +678,26 @@ impl TaskQueueStore for SqliteTaskQueueStore {
             ));
         }
         self.write(|tx| {
-            let changed = tx.execute(
-                "UPDATE workflow_tasks SET lifecycle_phase = 'destroyed', updated_at_ms = ?1 WHERE task_id = ?2",
-                params![now_ms, task_id],
-            )?;
-            if changed == 0 {
-                return Err(WorkflowError::NotFound(format!("task {task_id}")));
+            let current = read_task(tx, task_id)?.ok_or_else(|| WorkflowError::NotFound(format!("task {task_id}")))?;
+            if current.status == TaskStatus::InProgress
+                && current.lifecycle_phase == SlotLifecyclePhase::StopUnknown
+                && current.assigned_agent_id.is_none()
+            {
+                let can_retry = !current.circuit_broken && current.attempt < current.max_attempts;
+                let next_status = if can_retry { TaskStatus::Pending } else { TaskStatus::Failed };
+                tx.execute(
+                    "UPDATE workflow_tasks SET status = ?1, lifecycle_phase = 'destroyed', \
+                     lease_expires_at_ms = NULL, updated_at_ms = ?2 WHERE task_id = ?3",
+                    params![next_status.as_str(), now_ms, task_id],
+                )?;
+                if next_status == TaskStatus::Failed {
+                    cascade_cancel(tx, now_ms)?;
+                }
+            } else {
+                tx.execute(
+                    "UPDATE workflow_tasks SET lifecycle_phase = 'destroyed', updated_at_ms = ?1 WHERE task_id = ?2",
+                    params![now_ms, task_id],
+                )?;
             }
             read_task(tx, task_id)?.ok_or_else(|| WorkflowError::NotFound(format!("task {task_id}")))
         })

@@ -6,6 +6,8 @@
 //! `RemoteDispatchAttachment`), and performs proof-safe startup reconciliation.
 
 mod runtime_tables;
+#[cfg(test)]
+mod tests;
 
 use agent_swarm_core::{DispatchSafetyState, LivenessProof, PayerMode, Result, SlotLifecyclePhase, SwarmError, now_ms};
 use parking_lot::Mutex;
@@ -155,6 +157,17 @@ pub struct RemoteDispatchAttachmentRecord {
     pub name: String,
     pub sha256: String,
     pub metadata: serde_json::Map<String, Value>,
+    pub created_at_ms: u64,
+}
+
+/// Persisted queued steering or follow-up message row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedQueuedMessageRow {
+    pub message_id: String,
+    pub session_id: String,
+    pub content: String,
+    pub delivery_mode: String,
+    pub paused_on_failure: bool,
     pub created_at_ms: u64,
 }
 
@@ -324,6 +337,16 @@ CREATE TABLE IF NOT EXISTS remote_dispatch_attachments (
     created_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_remote_attach_fed ON remote_dispatch_attachments(federated_id, seq ASC);
+
+CREATE TABLE IF NOT EXISTS queued_session_messages (
+    message_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    content TEXT NOT NULL,
+    delivery_mode TEXT NOT NULL,
+    paused_on_failure INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_queued_msgs_session ON queued_session_messages(session_id, created_at_ms ASC);
 ";
 
 pub(super) fn db_err(e: rusqlite::Error) -> SwarmError {
@@ -675,5 +698,36 @@ impl OrchestratorStateStore {
             .map_err(db_err)?;
             Ok(())
         })
+    }
+
+    pub fn get_session(&self, session_id: &str) -> Result<Option<PersistedSessionRow>> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT session_id, slot_id, harness, tenant_id, fence, auth_slot, payer, workdir, \
+             worktree_slot_id, lifecycle_phase, last_used_ms, created_at_ms \
+             FROM sessions WHERE session_id = ?1",
+            params![session_id],
+            |r| {
+                let payer_s: Option<String> = r.get(6)?;
+                let phase_s: String = r.get(9)?;
+                Ok(PersistedSessionRow {
+                    session_id: r.get(0)?,
+                    slot_id: r.get(1)?,
+                    harness: r.get(2)?,
+                    tenant_id: r.get(3)?,
+                    fence: r.get::<_, i64>(4)?.max(0) as u64,
+                    auth_slot: r.get(5)?,
+                    payer: payer_s.as_deref().map(payer_from_str),
+                    workdir: r.get(7)?,
+                    worktree_slot_id: r.get(8)?,
+                    lifecycle_phase: SlotLifecyclePhase::parse_wire(&phase_s)
+                        .unwrap_or(SlotLifecyclePhase::StopUnknown),
+                    last_used_ms: r.get::<_, i64>(10)?.max(0) as u64,
+                    created_at_ms: r.get::<_, i64>(11)?.max(0) as u64,
+                })
+            },
+        )
+        .optional()
+        .map_err(db_err)
     }
 }

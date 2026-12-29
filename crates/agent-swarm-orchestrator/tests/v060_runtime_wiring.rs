@@ -99,13 +99,16 @@ async fn sqlite_wal_persists_state_across_restart_and_reconciles_active_to_stop_
             now_ms(),
         );
 
-        // Register an active dispatch and a pending HITL permission before simulated crash/restart.
+        // Simulate a separate active session that was mid-flight when the daemon crashed
+        // (never cleanly closed), carrying an Active dispatch, a pending HITL permission
+        // with task_id, an open DecisionGate, and a queued follow-up message.
+        let crashed_sid = SessionId::new("ses-crashed-wal");
         orch.state_store()
             .upsert_dispatch(&PersistedDispatchRow {
                 dispatch_id: "disp-orphan".into(),
                 run_id: Some("run-1".into()),
                 task_id: res.task_id.as_str().to_owned(),
-                session_id: session_id.as_str().to_owned(),
+                session_id: crashed_sid.as_str().to_owned(),
                 slot_id: res.slot_id.as_str().to_owned(),
                 fence_token: first_fence.0,
                 lifecycle_phase: SlotLifecyclePhase::Active,
@@ -125,7 +128,7 @@ async fn sqlite_wal_persists_state_across_restart_and_reconciles_active_to_stop_
         let (perm_view, _rx) = orch
             .hitl_broker()
             .enqueue_permission(
-                &session_id,
+                &crashed_sid,
                 Some(res.task_id.as_str().to_owned()),
                 "shell",
                 &json!({"cmd": "cargo check"}),
@@ -134,9 +137,20 @@ async fn sqlite_wal_persists_state_across_restart_and_reconciles_active_to_stop_
             .unwrap()
             .unwrap();
         pending_req_id = perm_view.request_id;
+        orch.hitl_broker()
+            .enqueue_session_message(&crashed_sid, "queued after crash", QueuedMessageDelivery::DeliverOnNextStep)
+            .unwrap();
 
-        // Closing the session saves its capsule and retired fence into SQLite WAL.
+        // Closing the completed session saves its capsule, retired fence, and marks its
+        // own real dispatch row Destroyed (ExitConfirmed) in SQLite WAL.
+        let live_dispatches = orch.state_store().list_dispatches_for_session(session_id.as_str()).unwrap();
+        assert!(!live_dispatches.is_empty(), "real task execution must register a dispatch row");
         assert!(orch.close_session(&session_id).await.unwrap());
+        let closed_dispatches = orch.state_store().list_dispatches_for_session(session_id.as_str()).unwrap();
+        assert!(
+            closed_dispatches.iter().all(|d| d.lifecycle_phase == SlotLifecyclePhase::Destroyed),
+            "clean close_session must mark session dispatches Destroyed with ExitConfirmed"
+        );
         orch.persist_runtime_snapshots();
         orch.shutdown(Duration::from_secs(2)).await;
     }
@@ -168,10 +182,18 @@ async fn sqlite_wal_persists_state_across_restart_and_reconciles_active_to_stop_
     let restored_cap = orch2.export_capsule(&session_id).await.unwrap();
     assert_eq!(restored_cap.session_id, session_id);
 
-    // 3. Pending HITL permission survived restart.
-    let pending = orch2.hitl_broker().list_pending_permissions(Some(session_id.as_str()));
+    // 3. Pending HITL permission (with task_id), NeedsPermission attention state, and queued
+    //    steering message all survived restart; queued message MUST NOT bypass pending permission.
+    let crashed_sid = SessionId::new("ses-crashed-wal");
+    let pending = orch2.hitl_broker().list_pending_permissions(Some(crashed_sid.as_str()));
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].request_id, pending_req_id);
+    assert!(pending[0].task_id.is_some(), "persisted task_id must survive restart");
+    assert_eq!(orch2.hitl_broker().list_queued_messages(&crashed_sid).len(), 1);
+    assert!(
+        orch2.hitl_broker().drain_deliverable_messages(&crashed_sid, true).is_empty(),
+        "restored NeedsPermission state must block queued message delivery across restart"
+    );
 
     // 4. Auth cooldown survived restart.
     let auth_status = orch2.quota_status().auth_slots;
@@ -370,6 +392,27 @@ async fn per_session_builtin_mcp_bridge_serves_all_tools_wakes_coordinator_and_f
             .await;
     assert_eq!(found["result"]["structuredContent"]["hits"].as_array().unwrap().len(), 1);
 
+    // 6b. Scope isolation: cross-run board topic and cross-run memory namespace MUST fail closed.
+    let cross_board = call(
+        "tools/call",
+        json!({
+            "name": "swarm_board_read",
+            "arguments": { "topic": "run:other-tenant-run:board", "limit": 5 }
+        }),
+    )
+    .await;
+    assert_eq!(cross_board["error"]["code"], -32003, "cross-run board read must fail closed: {cross_board}");
+    let cross_mem = call(
+        "tools/call",
+        json!({
+            "name": "swarm_memory_query",
+            "arguments": { "namespace": "other-tenant-run", "query": "secret" }
+        }),
+    )
+    .await;
+    assert_eq!(cross_mem["error"]["code"], -32003, "cross-run memory query must fail closed: {cross_mem}");
+    assert_eq!(guard.builtin_tokens().len(), 1, "builtin token must be exposed for leak redaction");
+
     // 7. Dropping McpRouteGuard immediately revokes the loopback route (404).
     drop(guard);
     let after_drop = http
@@ -442,6 +485,42 @@ async fn per_session_builtin_mcp_bridge_serves_all_tools_wakes_coordinator_and_f
         .await
         .unwrap();
     assert!(!stale_resp["error"].is_null(), "stale fence 1 must be rejected for session #2");
+
+    // 9. Regression test: live `SwarmOrchestrator::abandon_dispatch` IMMEDIATELY fences out
+    //    the active built-in MCP bridge session AND cancels parked HITL waiters without restart.
+    let r2_dispatches = orch.state_store().list_dispatches_for_session(r2.session_id.as_str()).unwrap();
+    let r2_disp_id = r2_dispatches.last().expect("real dispatch registered for r2").dispatch_id.clone();
+    let (_pv_ab, rx_ab) = orch
+        .hitl_broker()
+        .enqueue_permission(&r2.session_id, None, "shell", &json!({"cmd": "sleep 60"}), Some("sleep 60".into()))
+        .unwrap()
+        .unwrap();
+    let ab = orch
+        .abandon_dispatch(
+            &r2_disp_id,
+            FenceToken(r2.fence.0 + 1),
+            "operator abandoned silent worker",
+            LivenessProof::SilentTimeout { elapsed_ms: 5_000 },
+        )
+        .unwrap();
+    assert_eq!(ab.new_fence, r2.fence.0 + 1);
+    let waiter_res = tokio::time::timeout(Duration::from_secs(1), rx_ab).await.expect("waiter unblocked").unwrap();
+    assert!(matches!(waiter_res, agent_swarm_orchestrator::PermissionResolution::Denied { .. }));
+    let fenced_now: Value = http
+        .post(&mcp_url2)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": "swarm_board_read", "arguments": { "limit": 5 } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fenced_now["error"]["code"], -32001, "live abandon_dispatch must immediately fence out MCP bridge");
 
     orch.shutdown(Duration::from_secs(2)).await;
 }

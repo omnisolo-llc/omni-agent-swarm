@@ -254,6 +254,12 @@ impl ElasticBurstController {
         self
     }
 
+    /// Name/endpoint of the configured burst offload target, if any.
+    #[must_use]
+    pub fn target_endpoint(&self) -> Option<&str> {
+        self.target.as_deref().map(BurstTarget::target_name)
+    }
+
     #[must_use]
     pub fn evaluate(&self, pressure: &LocalPressure) -> BurstDecision {
         if pressure.queue_depth >= self.policy.max_local_queue_depth {

@@ -12,11 +12,11 @@
 //!   [`SwarmEventKind::PermissionRequested`], and wake immediately on resolution.
 
 use crate::policy_enforcer::PolicyEnforcer;
-use crate::state_store::{DecisionGateRecord, OrchestratorStateStore};
+use crate::state_store::{DecisionGateRecord, OrchestratorStateStore, PersistedQueuedMessageRow};
 use agent_swarm_core::{
     ApprovalActor, PendingPermissionRequest, PermissionApproval, PermissionDenial, PermissionGate, PermissionGrant,
-    QueuedMessageDelivery, Result, SessionAttentionState, SessionId, SwarmError, SwarmEvent, SwarmEventKind, TaskId,
-    canonical_tool_input_digest, now_ms, should_deliver_queued_message,
+    PermissionScope, QueuedMessageDelivery, Result, SessionAttentionState, SessionId, SwarmError, SwarmEvent,
+    SwarmEventKind, TaskId, canonical_tool_input_digest, now_ms, should_deliver_queued_message,
 };
 use agent_swarm_harnesses::driver::{PermissionHook, PermissionOption, PermissionRequest};
 use parking_lot::Mutex;
@@ -89,20 +89,49 @@ impl std::fmt::Debug for HitlBroker {
 
 impl HitlBroker {
     /// Construct a broker backed by `store` and `policy`, restoring any pending
-    /// permission requests persisted before a daemon restart.
+    /// permission requests, open decision gates' attention state, and queued
+    /// steering/follow-up messages persisted before a daemon restart.
     pub fn new(store: Arc<OrchestratorStateStore>, policy: Arc<PolicyEnforcer>) -> Result<Self> {
         let mut gate = PermissionGate::new();
-        for pending in store.load_pending_permissions()? {
-            let _ = gate.restore_pending(pending);
+        let mut task_ids = HashMap::new();
+        let mut attention = HashMap::new();
+        for (task_id, pending) in store.load_pending_permissions_with_task_ids()? {
+            let sid = SessionId::new(pending.session_id.clone());
+            let rid = pending.request_id.clone();
+            if gate.restore_pending(pending).is_ok() {
+                task_ids.insert(rid, task_id);
+                attention.insert(sid, SessionAttentionState::NeedsPermission);
+            }
+        }
+        for open_gate in store.list_open_decision_gates()? {
+            let sid = SessionId::new(open_gate.session_id);
+            attention.entry(sid).or_insert(SessionAttentionState::WaitingForAnswer);
+        }
+        let mut queued_messages: HashMap<SessionId, VecDeque<QueuedSessionMessage>> = HashMap::new();
+        for row in store.load_queued_messages()? {
+            let delivery = if row.delivery_mode == "deliver_on_next_step" {
+                QueuedMessageDelivery::DeliverOnNextStep
+            } else {
+                QueuedMessageDelivery::DeliverWhenIdle
+            };
+            let sid = SessionId::new(row.session_id.clone());
+            queued_messages.entry(sid).or_default().push_back(QueuedSessionMessage {
+                message_id: row.message_id,
+                session_id: row.session_id,
+                content: row.content,
+                delivery,
+                created_at_ms: row.created_at_ms,
+                paused_on_failure: row.paused_on_failure,
+            });
         }
         Ok(Self {
             inner: Mutex::new(Inner {
                 gate,
                 waiters: HashMap::new(),
-                task_ids: HashMap::new(),
+                task_ids,
                 question_waiters: HashMap::new(),
-                queued_messages: HashMap::new(),
-                attention: HashMap::new(),
+                queued_messages,
+                attention,
             }),
             store,
             policy,
@@ -259,11 +288,16 @@ impl HitlBroker {
             &serde_json::to_value(&grant).unwrap_or(Value::Null),
             now_ms(),
         )?;
+        let decision_label = match grant.scope {
+            PermissionScope::Once => "allow_once",
+            PermissionScope::ForThisSession => "allow_for_session",
+            PermissionScope::Always { .. } => "allow_always",
+        };
         self.emit_event(
             &sid,
             SwarmEventKind::PermissionDecision {
                 tool: grant.tool_name.clone(),
-                decision: "allow_once".into(),
+                decision: decision_label.into(),
                 tool_call_id: Some(grant.request_id.clone()),
             },
         );
@@ -425,6 +459,14 @@ impl HitlBroker {
             QueuedMessageDelivery::DeliverOnNextStep => "deliver_on_next_step",
             QueuedMessageDelivery::DeliverWhenIdle => "deliver_when_idle",
         };
+        self.store.insert_queued_message(&PersistedQueuedMessageRow {
+            message_id: msg.message_id.clone(),
+            session_id: msg.session_id.clone(),
+            content: msg.content.clone(),
+            delivery_mode: mode_label.into(),
+            paused_on_failure: false,
+            created_at_ms: msg.created_at_ms,
+        })?;
         self.emit_event(
             session_id,
             SwarmEventKind::SessionSteered { message_id: msg.message_id.clone(), delivery_mode: mode_label.into() },
@@ -435,14 +477,18 @@ impl HitlBroker {
     /// Pause all queued follow-ups for `session_id` after an active turn fails
     /// (preventing blind submission of stale queued messages).
     pub fn pause_queued_on_failure(&self, session_id: &SessionId) -> usize {
-        let mut inner = self.inner.lock();
-        let Some(q) = inner.queued_messages.get_mut(session_id) else {
-            return 0;
+        let count = {
+            let mut inner = self.inner.lock();
+            let Some(q) = inner.queued_messages.get_mut(session_id) else {
+                return 0;
+            };
+            for m in q.iter_mut() {
+                m.paused_on_failure = true;
+            }
+            q.len()
         };
-        for m in q.iter_mut() {
-            m.paused_on_failure = true;
-        }
-        q.len()
+        let _ = self.store.mark_queued_messages_paused(session_id.as_str());
+        count
     }
 
     /// Drain eligible queued steering / follow-up messages for `session_id`
@@ -453,22 +499,83 @@ impl HitlBroker {
         session_id: &SessionId,
         at_step_boundary: bool,
     ) -> Vec<QueuedSessionMessage> {
-        let mut inner = self.inner.lock();
-        let state = inner.attention.get(session_id).copied().unwrap_or(SessionAttentionState::Completed);
-        let Some(q) = inner.queued_messages.get_mut(session_id) else {
-            return Vec::new();
+        let delivered = {
+            let mut inner = self.inner.lock();
+            let state = inner.attention.get(session_id).copied().unwrap_or(SessionAttentionState::Completed);
+            let Some(q) = inner.queued_messages.get_mut(session_id) else {
+                return Vec::new();
+            };
+            let mut delivered = Vec::new();
+            let mut retained = VecDeque::with_capacity(q.len());
+            while let Some(msg) = q.pop_front() {
+                if !msg.paused_on_failure && should_deliver_queued_message(msg.delivery, state, at_step_boundary) {
+                    delivered.push(msg);
+                } else {
+                    retained.push_back(msg);
+                }
+            }
+            *q = retained;
+            delivered
         };
-        let mut delivered = Vec::new();
-        let mut retained = VecDeque::with_capacity(q.len());
-        while let Some(msg) = q.pop_front() {
-            if !msg.paused_on_failure && should_deliver_queued_message(msg.delivery, state, at_step_boundary) {
-                delivered.push(msg);
-            } else {
-                retained.push_back(msg);
+        for msg in &delivered {
+            let _ = self.store.delete_queued_message(&msg.message_id);
+        }
+        delivered
+    }
+
+    /// Cancel and wake any parked permission or question waiters bound to
+    /// `session_id` (invoked on session cancel, close, or `AbandonDispatch` so
+    /// blocking ACP permission threads never leak).
+    pub fn cancel_session_waiters(&self, session_id: &SessionId, reason: &str) -> usize {
+        let trimmed = if reason.trim().is_empty() { "session cancelled" } else { reason.trim() };
+        let open_gate_ids: Vec<String> = self
+            .store
+            .list_open_decision_gates()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|g| g.session_id == session_id.as_str())
+            .map(|g| g.gate_id)
+            .collect();
+        let (denied_waiters, cancelled_gates) = {
+            let mut inner = self.inner.lock();
+            let reqs = inner.gate.list_pending_for_session(session_id.as_str());
+            let mut denied = Vec::new();
+            let actor = ApprovalActor::Coordinator { coordinator_id: "session_lifecycle".into() };
+            for req in reqs {
+                if let Ok(denial) = inner.gate.deny_with_reason(&req.request_id, &actor, trimmed) {
+                    let tx = inner.waiters.remove(&req.request_id);
+                    inner.task_ids.remove(&req.request_id);
+                    denied.push((denial, tx));
+                }
+            }
+            let mut dropped_gates = 0usize;
+            for gid in &open_gate_ids {
+                if inner.question_waiters.remove(gid).is_some() {
+                    dropped_gates += 1;
+                }
+            }
+            inner.attention.insert(session_id.clone(), SessionAttentionState::Completed);
+            (denied, dropped_gates)
+        };
+        let count = denied_waiters.len() + cancelled_gates;
+        for (denial, tx) in denied_waiters {
+            let _ = self.store.resolve_permission_request(
+                &denial.request_id,
+                "cancelled",
+                &serde_json::to_value(&denial).unwrap_or(Value::Null),
+                now_ms(),
+            );
+            if let Some(tx) = tx {
+                let _ = tx.send(PermissionResolution::Denied { denial });
             }
         }
-        *q = retained;
-        delivered
+        count
+    }
+
+    /// Whether `session_id` currently has any pending permission requests.
+    #[must_use]
+    pub fn has_pending_permissions(&self, session_id: &SessionId) -> bool {
+        !self.inner.lock().gate.list_pending_for_session(session_id.as_str()).is_empty()
     }
 
     /// List queued steering / follow-up messages for `session_id`.

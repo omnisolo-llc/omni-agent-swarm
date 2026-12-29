@@ -72,10 +72,25 @@ impl McpRouteGuard {
         self.tokens.is_empty() && self.builtin_tokens.is_empty()
     }
 
-    /// Ephemeral 32-hex route tokens bound to this session (for leak redaction).
+    /// Ephemeral 32-hex upstream proxy route tokens bound to this session (for leak redaction).
     #[must_use]
     pub fn tokens(&self) -> &[String] {
         &self.tokens
+    }
+
+    /// Ephemeral 32-hex built-in loopback MCP route tokens bound to this session (for leak redaction).
+    #[must_use]
+    pub fn builtin_tokens(&self) -> &[String] {
+        &self.builtin_tokens
+    }
+
+    /// All ephemeral 32-hex route tokens (both upstream proxy and built-in) owned by this guard.
+    #[must_use]
+    pub fn all_tokens(&self) -> Vec<String> {
+        let mut all = Vec::with_capacity(self.tokens.len() + self.builtin_tokens.len());
+        all.extend(self.tokens.iter().cloned());
+        all.extend(self.builtin_tokens.iter().cloned());
+        all
     }
 
     /// Merge another guard into this guard so both revoke together on drop.

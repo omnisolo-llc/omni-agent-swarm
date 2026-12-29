@@ -3,8 +3,10 @@
 //! `Deliberation`), async HITL, checkpoints, memory, federation, trajectory,
 //! and tiering RPCs.
 
+mod deliberation;
 mod hitl_memory;
 
+pub(crate) use deliberation::{critique_deliberation, execute_deliberation, propose_deliberation, start_deliberation};
 pub(crate) use hitl_memory::{
     answer_question, create_decision_gate, fork_session_http, fork_session_rpc, list_federated_dispatches,
     list_pending_permissions, propose_memory, query_memory, queue_follow_up_http, queue_follow_up_rpc,
@@ -18,7 +20,7 @@ use crate::{
 use agent_swarm_core::{FenceToken, LivenessProof, ReleasePolicy, TaskId, now_ms};
 use agent_swarm_orchestrator::{DeliberationSnapshot, WorkflowRole};
 use agent_swarm_quota::{ModelTier, PlanQuotaBucket, ProbeEvaluation, TierFallbackDirection, TierRoutingStrategy};
-use agent_swarm_workflow::{CritiqueVerdict, DagTaskSpec, DeliberationConfig, TaskDag};
+use agent_swarm_workflow::{DagTaskSpec, TaskDag};
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Extension, State};
@@ -29,6 +31,116 @@ use serde_json::{Value, json};
 
 pub(super) fn invalid_req(fmt: WireFormat, msg: impl Into<String>) -> NegotiatedError {
     NegotiatedError(fmt, ApiError::new(StatusCode::BAD_REQUEST, "INVALID_REQUEST", msg))
+}
+
+pub(super) fn forbidden_req(fmt: WireFormat, msg: impl Into<String>) -> NegotiatedError {
+    NegotiatedError(fmt, ApiError::new(StatusCode::FORBIDDEN, "FORBIDDEN", msg))
+}
+
+pub(super) fn ensure_session_tenant(
+    state: &ServerState,
+    fmt: WireFormat,
+    session_id: &str,
+    caller: &CallerScope,
+) -> NegResult<()> {
+    if let Some(tenant) = caller.tenant() {
+        let owner = state.orchestrator.session_owner(&agent_swarm_core::SessionId::new(session_id));
+        if owner.as_ref().and_then(|o| o.as_deref()) != Some(tenant) {
+            return Err(NegotiatedError(
+                fmt,
+                ApiError::new(StatusCode::NOT_FOUND, "SESSION_NOT_FOUND", format!("session `{session_id}` not found")),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_run_tenant(
+    state: &ServerState,
+    fmt: WireFormat,
+    run_id: &str,
+    caller: &CallerScope,
+) -> NegResult<()> {
+    if let Some(tenant) = caller.tenant() {
+        let run = state
+            .orchestrator
+            .dag_runner()
+            .get_run(run_id)
+            .map_err(|e| NegotiatedError(fmt, api_err_from_swarm(&state.orchestrator, e)))?;
+        if run.as_ref().and_then(|r| r.tenant_id.as_deref()) != Some(tenant) {
+            return Err(NegotiatedError(
+                fmt,
+                ApiError::new(StatusCode::NOT_FOUND, "RUN_NOT_FOUND", format!("run `{run_id}` not found")),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_dispatch_tenant(
+    state: &ServerState,
+    fmt: WireFormat,
+    dispatch_id: &str,
+    caller: &CallerScope,
+) -> NegResult<()> {
+    if let Some(tenant) = caller.tenant() {
+        let row = state
+            .orchestrator
+            .state_store()
+            .get_dispatch(dispatch_id)
+            .map_err(|e| NegotiatedError(fmt, api_err_from_swarm(&state.orchestrator, e)))?;
+        let Some(row) = row else {
+            return Err(NegotiatedError(
+                fmt,
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "DISPATCH_NOT_FOUND",
+                    format!("dispatch `{dispatch_id}` not found"),
+                ),
+            ));
+        };
+        let session_ok = state
+            .orchestrator
+            .session_owner(&agent_swarm_core::SessionId::new(row.session_id.clone()))
+            .and_then(|o| o)
+            .as_deref()
+            == Some(tenant);
+        let run_ok = row
+            .run_id
+            .as_deref()
+            .and_then(|rid| state.orchestrator.dag_runner().get_run(rid).ok().flatten())
+            .and_then(|r| r.tenant_id)
+            .as_deref()
+            == Some(tenant);
+        if !session_ok && !run_ok {
+            return Err(NegotiatedError(
+                fmt,
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "DISPATCH_NOT_FOUND",
+                    format!("dispatch `{dispatch_id}` not found"),
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_agent_identity(
+    fmt: WireFormat,
+    presented_id: &str,
+    caller: &CallerScope,
+    field: &str,
+) -> NegResult<()> {
+    if let Some(bound) = caller.sandboxed_agent()
+        && presented_id.trim() != bound
+    {
+        return Err(forbidden_req(
+            fmt,
+            format!("sandboxed agent `{bound}` cannot spoof `{field}` as `{presented_id}`"),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn decode_body<P, J>(
@@ -83,7 +195,7 @@ fn wf_task_to_pb(t: &agent_swarm_workflow::TaskRecord) -> pb::WorkflowTaskRecord
     }
 }
 
-fn delib_to_pb(s: &DeliberationSnapshot) -> pb::DeliberationSnapshotRecord {
+pub(super) fn delib_to_pb(s: &DeliberationSnapshot) -> pb::DeliberationSnapshotRecord {
     let phase = serde_json::to_value(s.phase)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
@@ -96,7 +208,7 @@ fn delib_to_pb(s: &DeliberationSnapshot) -> pb::DeliberationSnapshotRecord {
     }
 }
 
-fn build_dag_from_pb(plan_id: &str, tasks: Vec<pb::DagTaskSpec>) -> TaskDag {
+pub(super) fn build_dag_from_pb(plan_id: &str, tasks: Vec<pb::DagTaskSpec>) -> TaskDag {
     let mut d = TaskDag::new(plan_id.to_owned());
     for t in tasks {
         let payload = if t.payload_json.trim().is_empty() {
@@ -118,7 +230,7 @@ fn build_dag_from_pb(plan_id: &str, tasks: Vec<pb::DagTaskSpec>) -> TaskDag {
     d
 }
 
-fn build_dag_from_json(plan_id: &str, tasks: Vec<DagTaskSpec>) -> TaskDag {
+pub(super) fn build_dag_from_json(plan_id: &str, tasks: Vec<DagTaskSpec>) -> TaskDag {
     let mut d = TaskDag::new(plan_id.to_owned());
     for mut t in tasks {
         if t.parent_plan_id.is_empty() {
@@ -284,6 +396,7 @@ struct SubmitDagJson {
 
 pub(crate) async fn submit_dag(
     State(state): State<ServerState>,
+    Extension(caller): Extension<CallerScope>,
     headers: HeaderMap,
     body: Bytes,
 ) -> NegResult<Response> {
@@ -293,6 +406,9 @@ pub(crate) async fn submit_dag(
         Ok(p) => (p.run_id, build_dag_from_pb(&p.plan_id, p.tasks)),
         Err(j) => (j.run_id, build_dag_from_json(&j.plan_id, j.tasks)),
     };
+    if let Some(ref rid) = run_id {
+        ensure_run_tenant(&state, fmt, rid, &caller)?;
+    }
     let progress = state
         .orchestrator
         .dag_runner()
@@ -325,6 +441,7 @@ fn default_lease_ttl() -> i64 {
 
 pub(crate) async fn claim_task(
     State(state): State<ServerState>,
+    Extension(caller): Extension<CallerScope>,
     headers: HeaderMap,
     body: Bytes,
 ) -> NegResult<Response> {
@@ -334,6 +451,7 @@ pub(crate) async fn claim_task(
         Ok(p) => (p.agent_id, p.role, if p.lease_ttl_ms <= 0 { 60_000 } else { p.lease_ttl_ms }),
         Err(j) => (j.agent_id, j.role, j.lease_ttl_ms),
     };
+    ensure_agent_identity(fmt, &agent_id, &caller, "agent_id")?;
     let claimed = state
         .orchestrator
         .dag_runner()
@@ -365,6 +483,7 @@ fn default_true() -> bool {
 
 pub(crate) async fn update_workflow_task(
     State(state): State<ServerState>,
+    Extension(caller): Extension<CallerScope>,
     headers: HeaderMap,
     body: Bytes,
 ) -> NegResult<Response> {
@@ -396,6 +515,7 @@ pub(crate) async fn update_workflow_task(
             j.retryable,
         ),
     };
+    ensure_agent_identity(fmt, &agent_id, &caller, "agent_id")?;
     let runner = state.orchestrator.dag_runner();
     let rec = match action.as_str() {
         "complete" => runner.complete_task(run_id.as_deref(), &task_id, &agent_id, attempt, &result_val),
@@ -422,6 +542,7 @@ struct AbandonDispatchJson {
 
 pub(crate) async fn abandon_dispatch(
     State(state): State<ServerState>,
+    Extension(caller): Extension<CallerScope>,
     headers: HeaderMap,
     body: Bytes,
 ) -> NegResult<Response> {
@@ -435,6 +556,7 @@ pub(crate) async fn abandon_dispatch(
         Ok(p) => (p.dispatch_id, p.next_fence, p.reason, p.proof_kind, p.elapsed_ms),
         Err(j) => (j.dispatch_id, j.next_fence, j.reason, j.proof_kind, j.elapsed_ms),
     };
+    ensure_dispatch_tenant(&state, fmt, &dispatch_id, &caller)?;
     let proof = if proof_kind.eq_ignore_ascii_case("silent_timeout") {
         LivenessProof::SilentTimeout { elapsed_ms }
     } else {
@@ -444,7 +566,6 @@ pub(crate) async fn abandon_dispatch(
     };
     let out = state
         .orchestrator
-        .session_coordinator()
         .abandon_dispatch(&dispatch_id, FenceToken(next_fence), &reason, proof)
         .map_err(|e| NegotiatedError(fmt, api_err_from_swarm(&state.orchestrator, e)))?;
     let pb_out = pb::AbandonDispatchResponse {
@@ -470,6 +591,7 @@ struct ReleaseSlotJson {
 
 pub(crate) async fn release_slot(
     State(state): State<ServerState>,
+    Extension(caller): Extension<CallerScope>,
     headers: HeaderMap,
     body: Bytes,
 ) -> NegResult<Response> {
@@ -479,6 +601,7 @@ pub(crate) async fn release_slot(
         Ok(p) => (p.dispatch_id, p.archive_trajectory, p.delete_worktree, p.force_reason),
         Err(j) => (j.dispatch_id, j.archive_trajectory, j.delete_worktree, j.force_reason),
     };
+    ensure_dispatch_tenant(&state, fmt, &dispatch_id, &caller)?;
     let policy = match force_reason {
         Some(r) if !r.trim().is_empty() => ReleasePolicy::ForceOverride { reason: r },
         _ => ReleasePolicy::SafeOnly,
@@ -511,6 +634,7 @@ struct PostMessageJson {
 
 pub(crate) async fn post_message(
     State(state): State<ServerState>,
+    Extension(caller): Extension<CallerScope>,
     headers: HeaderMap,
     body: Bytes,
 ) -> NegResult<Response> {
@@ -526,6 +650,10 @@ pub(crate) async fn post_message(
         ),
         Err(j) => (j.topic, j.sender_id, j.kind, j.payload, j.run_id),
     };
+    ensure_agent_identity(fmt, &sender_id, &caller, "sender_id")?;
+    if let Some(ref rid) = run_id {
+        ensure_run_tenant(&state, fmt, rid, &caller)?;
+    }
     let ev = state
         .orchestrator
         .dag_runner()
@@ -576,160 +704,4 @@ pub(crate) async fn read_board(
             .collect(),
     };
     Ok(respond_pb_or_json(fmt, StatusCode::OK, &pb_resp, &json!({ "topic": topic, "messages": events })))
-}
-
-// ----------------------------------------------------------------- Deliberation
-
-#[derive(Debug, Deserialize)]
-struct StartDeliberationJson {
-    #[serde(default)]
-    deliberation_id: Option<String>,
-    #[serde(default)]
-    min_approvals: u32,
-    #[serde(default)]
-    max_rounds: u32,
-    #[serde(default)]
-    require_cross_family_critic: bool,
-}
-
-pub(crate) async fn start_deliberation(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> NegResult<Response> {
-    let (fmt, parsed) = decode_body::<pb::StartDeliberationRequest, StartDeliberationJson>(
-        &state,
-        &headers,
-        &body,
-        "StartDeliberationRequest",
-    )?;
-    let (delib_id, min_approvals, max_rounds, cross_family) = match parsed {
-        Ok(p) => (p.deliberation_id, p.min_approvals, p.max_rounds, p.require_cross_family_critic),
-        Err(j) => (j.deliberation_id, j.min_approvals, j.max_rounds, j.require_cross_family_critic),
-    };
-    let mut cfg = DeliberationConfig::default();
-    if min_approvals > 0 {
-        cfg.min_approvals = min_approvals as usize;
-    }
-    if max_rounds > 0 {
-        cfg.max_revision_rounds = max_rounds;
-    }
-    cfg.require_cross_family_critic = cross_family;
-    let snap = state
-        .orchestrator
-        .dag_runner()
-        .start_deliberation(delib_id, cfg)
-        .map_err(|e| NegotiatedError(fmt, api_err_from_swarm(&state.orchestrator, e)))?;
-    let pb_snap = delib_to_pb(&snap);
-    Ok(respond_pb_or_json(fmt, StatusCode::OK, &pb_snap, &snap))
-}
-
-#[derive(Debug, Deserialize)]
-struct ProposeDeliberationJson {
-    deliberation_id: String,
-    agent_id: String,
-    #[serde(default)]
-    proposer_family: Option<String>,
-    plan_id: String,
-    tasks: Vec<DagTaskSpec>,
-    #[serde(default)]
-    rationale: String,
-}
-
-pub(crate) async fn propose_deliberation(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> NegResult<Response> {
-    let (fmt, parsed) = decode_body::<pb::ProposeDeliberationRequest, ProposeDeliberationJson>(
-        &state,
-        &headers,
-        &body,
-        "ProposeDeliberationRequest",
-    )?;
-    let (delib_id, agent_id, family, dag, rationale) = match parsed {
-        Ok(p) => {
-            (p.deliberation_id, p.agent_id, p.proposer_family, build_dag_from_pb(&p.plan_id, p.tasks), p.rationale)
-        }
-        Err(j) => {
-            (j.deliberation_id, j.agent_id, j.proposer_family, build_dag_from_json(&j.plan_id, j.tasks), j.rationale)
-        }
-    };
-    let snap = state
-        .orchestrator
-        .dag_runner()
-        .propose_deliberation(&delib_id, &agent_id, family.as_deref(), dag, &rationale)
-        .map_err(|e| NegotiatedError(fmt, api_err_from_swarm(&state.orchestrator, e)))?;
-    let pb_snap = delib_to_pb(&snap);
-    Ok(respond_pb_or_json(fmt, StatusCode::OK, &pb_snap, &snap))
-}
-
-#[derive(Debug, Deserialize)]
-struct CritiqueDeliberationJson {
-    deliberation_id: String,
-    critic_id: String,
-    #[serde(default)]
-    critic_family: Option<String>,
-    verdict: String,
-    #[serde(default)]
-    comments: String,
-}
-
-pub(crate) async fn critique_deliberation(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> NegResult<Response> {
-    let (fmt, parsed) = decode_body::<pb::CritiqueDeliberationRequest, CritiqueDeliberationJson>(
-        &state,
-        &headers,
-        &body,
-        "CritiqueDeliberationRequest",
-    )?;
-    let (delib_id, critic_id, family, verdict_raw, comments) = match parsed {
-        Ok(p) => (p.deliberation_id, p.critic_id, p.critic_family, p.verdict, p.comments),
-        Err(j) => (j.deliberation_id, j.critic_id, j.critic_family, j.verdict, j.comments),
-    };
-    let verdict = match verdict_raw.trim().to_ascii_lowercase().as_str() {
-        "approve" => CritiqueVerdict::Approve,
-        "request_changes" => CritiqueVerdict::RequestChanges,
-        "reject" => CritiqueVerdict::Reject,
-        other => return Err(invalid_req(fmt, format!("unsupported deliberation verdict `{other}`"))),
-    };
-    let snap = state
-        .orchestrator
-        .dag_runner()
-        .critique_deliberation(&delib_id, &critic_id, family.as_deref(), verdict, &comments)
-        .map_err(|e| NegotiatedError(fmt, api_err_from_swarm(&state.orchestrator, e)))?;
-    let pb_snap = delib_to_pb(&snap);
-    Ok(respond_pb_or_json(fmt, StatusCode::OK, &pb_snap, &snap))
-}
-
-#[derive(Debug, Deserialize)]
-struct ExecuteDeliberationJson {
-    deliberation_id: String,
-}
-
-pub(crate) async fn execute_deliberation(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> NegResult<Response> {
-    let (fmt, parsed) = decode_body::<pb::ExecuteDeliberationRequest, ExecuteDeliberationJson>(
-        &state,
-        &headers,
-        &body,
-        "ExecuteDeliberationRequest",
-    )?;
-    let delib_id = match parsed {
-        Ok(p) => p.deliberation_id,
-        Err(j) => j.deliberation_id,
-    };
-    let snap = state
-        .orchestrator
-        .dag_runner()
-        .execute_deliberation(&delib_id)
-        .map_err(|e| NegotiatedError(fmt, api_err_from_swarm(&state.orchestrator, e)))?;
-    let pb_snap = delib_to_pb(&snap);
-    Ok(respond_pb_or_json(fmt, StatusCode::OK, &pb_snap, &snap))
 }

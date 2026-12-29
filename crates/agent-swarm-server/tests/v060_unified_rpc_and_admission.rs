@@ -42,6 +42,7 @@ async fn spawn_test_server(
 
     let mut tenant_tokens = HashMap::new();
     tenant_tokens.insert("tenant-alpha-token-0123456789".into(), "alpha".into());
+    tenant_tokens.insert("tenant-beta-token-01234567890".into(), "beta".into());
     let mut agent_tokens = HashMap::new();
     agent_tokens.insert("sandboxed-agent-token-0123456789".into(), "ses-agent-1".into());
 
@@ -81,6 +82,7 @@ async fn declarative_admission_matrix_and_unified_protobuf_rpcs_work_end_to_end(
     let human_ui = mk_client("human-ui-token-0123456789");
     let dataplane = mk_client("dataplane-token-0123456789");
     let tenant = mk_client("tenant-alpha-token-0123456789");
+    let tenant_beta = mk_client("tenant-beta-token-01234567890");
     let agent = mk_client("sandboxed-agent-token-0123456789");
 
     // 1. Admission matrix blocks SandboxedAgent BEFORE handler dispatch on privileged routes.
@@ -211,7 +213,30 @@ async fn declarative_admission_matrix_and_unified_protobuf_rpcs_work_end_to_end(
     let listed = human_ui.list_pending_permissions(Some(sid.as_str().to_owned())).await.unwrap();
     assert_eq!(listed.requests.len(), 2);
 
-    // Coordinator CANNOT approve.
+    // Coordinator CANNOT approve, and DataPlane CANNOT impersonate human_ui or read ui_nonce.
+    let dp_listed = dataplane.list_pending_permissions(Some(sid.as_str().to_owned())).await.unwrap();
+    assert_eq!(dp_listed.requests.len(), 2);
+    assert!(
+        dp_listed.requests.iter().all(|r| r.ui_nonce.is_empty()),
+        "DataPlane must never receive raw ui_nonce values"
+    );
+    assert!(
+        dataplane
+            .resolve_permission(&pb::ResolvePermissionRequest {
+                request_id: pv1.request_id.clone(),
+                approve: true,
+                actor_kind: "human_ui".into(),
+                ui_nonce: Some(pv1.ui_nonce.clone()),
+                coordinator_id: None,
+                input_digest: Some(pv1.input_digest.clone()),
+                scope: Some("once".into()),
+                pattern: None,
+                reason: None,
+            })
+            .await
+            .is_err(),
+        "DataPlane must not impersonate HumanUi to approve a permission"
+    );
     assert!(
         dataplane
             .resolve_permission(&pb::ResolvePermissionRequest {
@@ -467,7 +492,78 @@ async fn declarative_admission_matrix_and_unified_protobuf_rpcs_work_end_to_end(
         .expect("executed deliberation task should be claimable");
     assert_eq!(claimed_delib.task_id, "wf-delib-1");
 
-    // 8. Federation list RPC accessible to Admin/DataPlane.
+    // 8. Cross-tenant & SandboxedAgent identity isolation regression checks.
+    let alpha_sub = admin
+        .submit_task(
+            &TaskRequest::new(HarnessKind::Custom("echo".into()), "alpha private session")
+                .with_tenant("alpha")
+                .with_policy(SessionPolicy::fresh_session()),
+            true,
+        )
+        .await
+        .unwrap();
+    let alpha_sid = SessionId::new(alpha_sub.result.unwrap().session_id);
+    let (_alpha_pv, _alpha_rx) = orch
+        .hitl_broker()
+        .enqueue_permission(&alpha_sid, None, "shell", &json!({"cmd": "ls"}), Some("ls".into()))
+        .unwrap()
+        .unwrap();
+    let alpha_gate = tenant
+        .create_decision_gate(&pb::CreateDecisionGateRequest {
+            run_id: Some("run-rpc-1".into()),
+            session_id: alpha_sid.as_str().to_owned(),
+            kind: "question".into(),
+            prompt: "Alpha only?".into(),
+            options: vec!["yes".into()],
+        })
+        .await
+        .unwrap();
+    // Tenant beta CANNOT see alpha's permissions, steer/fork/rewind alpha's session, or answer alpha's gate.
+    assert!(tenant_beta.list_pending_permissions(None).await.unwrap().requests.is_empty());
+    assert!(tenant_beta.steer_session(&alpha_sid, "cross-tenant inject").await.is_err());
+    assert!(
+        tenant_beta
+            .fork_session(&pb::ForkSessionRequest {
+                parent_session_id: alpha_sid.as_str().to_owned(),
+                child_session_id: None,
+                child_working_dir: None,
+                child_worktree_path: None,
+                max_lineage_depth: 4,
+            })
+            .await
+            .is_err()
+    );
+    assert!(
+        tenant_beta
+            .answer_question(&pb::AnswerQuestionRequest {
+                gate_id: alpha_gate.gate_id,
+                answer_json: r#""yes""#.into(),
+                actor: "human_ui".into(),
+            })
+            .await
+            .is_err()
+    );
+    // SandboxedAgent bound to `ses-agent-1` CANNOT spoof another agent_id/sender_id.
+    assert!(
+        agent
+            .claim_task(&pb::ClaimTaskRequest { agent_id: "spoofed-agent".into(), role: None, lease_ttl_ms: 10_000 })
+            .await
+            .is_err()
+    );
+    assert!(
+        agent
+            .post_message(&pb::PostMessageRequest {
+                topic: "run:run-rpc-1:board".into(),
+                sender_id: "admin-coordinator".into(),
+                kind: "worker_done".into(),
+                payload_json: "{}".into(),
+                run_id: Some("run-rpc-1".into()),
+            })
+            .await
+            .is_err()
+    );
+
+    // 9. Federation list RPC accessible to Admin/DataPlane.
     let feds = admin.list_federated_dispatches().await.unwrap();
     assert!(feds.dispatches.is_empty());
 
@@ -528,8 +624,28 @@ async fn daemon_config_wires_elastic_burst_controller_and_records_federated_disp
     assert_eq!(feds.len(), 1);
     assert_eq!(feds[0].status, "completed");
     assert!(feds[0].target_endpoint.contains(&unauth_addr.to_string()));
+    let atts = local_orch.state_store().list_remote_attachments(&feds[0].federated_id).unwrap();
+    assert_eq!(atts.len(), 1, "federated dispatch must record task_manifest attachment");
+    assert_eq!(atts[0].kind, "task_manifest");
 
+    // Shut down remote server and confirm failed burst offload records a `failed` federated dispatch row.
     unauth_srv.abort();
+    let failed_res = local_orch
+        .run(
+            TaskRequest::new(HarnessKind::Custom("echo".into()), "burst fails after remote stops")
+                .with_policy(SessionPolicy::fresh_session()),
+        )
+        .await;
+    assert!(failed_res.is_err());
+    let feds_after = local_orch.state_store().list_federated_dispatches().unwrap();
+    let failed_feds: Vec<_> = feds_after.iter().filter(|f| f.status == "failed" && f.error_text.is_some()).collect();
+    assert!(!failed_feds.is_empty(), "failed burst offload must persist failed federated_dispatches row(s)");
+    assert_eq!(
+        local_orch.state_store().list_remote_attachments(&failed_feds[0].federated_id).unwrap().len(),
+        1,
+        "failed federated dispatch must also record its task_manifest attachment"
+    );
+
     local_orch.shutdown(Duration::from_secs(2)).await;
     remote_orch.shutdown(Duration::from_secs(2)).await;
 }

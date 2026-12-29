@@ -3,15 +3,15 @@
 //! `RewindSession`), durable memory (`QueryMemory`, `ProposeMemory`), and
 //! federation HTTP/Protobuf handlers.
 
-use super::{decode_body, invalid_req, respond_pb_or_json};
+use super::{decode_body, ensure_run_tenant, ensure_session_tenant, forbidden_req, invalid_req, respond_pb_or_json};
 use crate::{
-    NegResult, NegotiatedError, ServerState, WireFormat, api_err_from_swarm, decode_pb, pb, request_wire_format,
-    response_wire_format,
+    CallerScope, NegResult, NegotiatedError, ServerState, WireFormat, api_err_from_swarm, decode_pb, pb,
+    request_wire_format, response_wire_format,
 };
 use agent_swarm_core::{ApprovalActor, PermissionApproval, PermissionScope, QueuedMessageDelivery, SessionId};
 use agent_swarm_memory::MemoryScope;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde::Deserialize;
@@ -67,6 +67,7 @@ struct CreateGateJson {
 
 pub(crate) async fn create_decision_gate(
     State(state): State<ServerState>,
+    Extension(caller): Extension<CallerScope>,
     headers: HeaderMap,
     body: Bytes,
 ) -> NegResult<Response> {
@@ -80,6 +81,10 @@ pub(crate) async fn create_decision_gate(
         Ok(p) => (p.run_id, p.session_id, p.kind, p.prompt, p.options),
         Err(j) => (j.run_id, j.session_id, j.kind, j.prompt, j.options),
     };
+    ensure_session_tenant(&state, fmt, &session_id, &caller)?;
+    if let Some(ref rid) = run_id {
+        ensure_run_tenant(&state, fmt, rid, &caller)?;
+    }
     let (gate, _rx) = state
         .orchestrator
         .hitl_broker()
@@ -97,6 +102,7 @@ pub(crate) struct ListPermissionsQuery {
 
 pub(crate) async fn list_pending_permissions(
     State(state): State<ServerState>,
+    Extension(caller): Extension<CallerScope>,
     Query(q): Query<ListPermissionsQuery>,
     headers: HeaderMap,
     body: Bytes,
@@ -108,7 +114,19 @@ pub(crate) async fn list_pending_permissions(
     } else {
         q.session_id
     };
-    let items = state.orchestrator.hitl_broker().list_pending_permissions(session_filter.as_deref());
+    let reveal_nonce = state.can_act_as_human_ui(&caller);
+    let mut items = state.orchestrator.hitl_broker().list_pending_permissions(session_filter.as_deref());
+    if let Some(tenant) = caller.tenant() {
+        items.retain(|r| {
+            state.orchestrator.session_owner(&SessionId::new(r.session_id.clone())).and_then(|o| o).as_deref()
+                == Some(tenant)
+        });
+    }
+    if !reveal_nonce {
+        for r in &mut items {
+            r.ui_nonce.clear();
+        }
+    }
     let pb_resp = pb::ListPendingPermissionsResponse {
         requests: items
             .iter()
@@ -148,6 +166,7 @@ struct ResolvePermissionJson {
 
 pub(crate) async fn resolve_permission(
     State(state): State<ServerState>,
+    Extension(caller): Extension<CallerScope>,
     headers: HeaderMap,
     body: Bytes,
 ) -> NegResult<Response> {
@@ -182,7 +201,14 @@ pub(crate) async fn resolve_permission(
                 j.reason,
             ),
         };
-    let actor = match actor_kind.trim().to_ascii_lowercase().as_str() {
+    let actor_norm = actor_kind.trim().to_ascii_lowercase();
+    if (approve || actor_norm == "human_ui") && !state.can_act_as_human_ui(&caller) {
+        return Err(forbidden_req(
+            fmt,
+            "only an authenticated HumanUi caller may approve permissions or present actor_kind=human_ui",
+        ));
+    }
+    let actor = match actor_norm.as_str() {
         "human_ui" => ApprovalActor::HumanUi { ui_nonce: ui_nonce.unwrap_or_default() },
         "coordinator" => ApprovalActor::Coordinator { coordinator_id: coordinator_id.unwrap_or_default() },
         "background_agent" => ApprovalActor::BackgroundAgent { agent_id: coordinator_id.unwrap_or_default() },
@@ -236,6 +262,7 @@ struct SessionMessageJson {
 
 async fn enqueue_session_msg_inner(
     state: ServerState,
+    caller: CallerScope,
     path_sid: Option<String>,
     headers: HeaderMap,
     body: Bytes,
@@ -261,6 +288,7 @@ async fn enqueue_session_msg_inner(
     if sid.trim().is_empty() {
         return Err(invalid_req(fmt, "session_id is required"));
     }
+    ensure_session_tenant(&state, fmt, &sid, &caller)?;
     let msg = state
         .orchestrator
         .hitl_broker()
@@ -281,36 +309,40 @@ async fn enqueue_session_msg_inner(
 
 pub(crate) async fn steer_session_http(
     State(state): State<ServerState>,
+    Extension(caller): Extension<CallerScope>,
     Path(id): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> NegResult<Response> {
-    enqueue_session_msg_inner(state, Some(id), headers, body, QueuedMessageDelivery::DeliverOnNextStep).await
+    enqueue_session_msg_inner(state, caller, Some(id), headers, body, QueuedMessageDelivery::DeliverOnNextStep).await
 }
 
 pub(crate) async fn steer_session_rpc(
     State(state): State<ServerState>,
+    Extension(caller): Extension<CallerScope>,
     headers: HeaderMap,
     body: Bytes,
 ) -> NegResult<Response> {
-    enqueue_session_msg_inner(state, None, headers, body, QueuedMessageDelivery::DeliverOnNextStep).await
+    enqueue_session_msg_inner(state, caller, None, headers, body, QueuedMessageDelivery::DeliverOnNextStep).await
 }
 
 pub(crate) async fn queue_follow_up_http(
     State(state): State<ServerState>,
+    Extension(caller): Extension<CallerScope>,
     Path(id): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> NegResult<Response> {
-    enqueue_session_msg_inner(state, Some(id), headers, body, QueuedMessageDelivery::DeliverWhenIdle).await
+    enqueue_session_msg_inner(state, caller, Some(id), headers, body, QueuedMessageDelivery::DeliverWhenIdle).await
 }
 
 pub(crate) async fn queue_follow_up_rpc(
     State(state): State<ServerState>,
+    Extension(caller): Extension<CallerScope>,
     headers: HeaderMap,
     body: Bytes,
 ) -> NegResult<Response> {
-    enqueue_session_msg_inner(state, None, headers, body, QueuedMessageDelivery::DeliverWhenIdle).await
+    enqueue_session_msg_inner(state, caller, None, headers, body, QueuedMessageDelivery::DeliverWhenIdle).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -327,6 +359,7 @@ fn default_human_actor() -> String {
 
 pub(crate) async fn answer_question(
     State(state): State<ServerState>,
+    Extension(caller): Extension<CallerScope>,
     headers: HeaderMap,
     body: Bytes,
 ) -> NegResult<Response> {
@@ -340,6 +373,28 @@ pub(crate) async fn answer_question(
         ),
         Err(j) => (j.gate_id, j.answer, j.actor),
     };
+    if caller.tenant().is_some() {
+        let existing = state
+            .orchestrator
+            .state_store()
+            .get_decision_gate(&gate_id)
+            .map_err(|e| NegotiatedError(fmt, api_err_from_swarm(&state.orchestrator, e)))?
+            .ok_or_else(|| {
+                NegotiatedError(
+                    fmt,
+                    crate::ApiError::new(
+                        StatusCode::NOT_FOUND,
+                        "GATE_NOT_FOUND",
+                        format!("decision gate `{gate_id}` not found"),
+                    ),
+                )
+            })?;
+        if let Some(ref rid) = existing.run_id {
+            ensure_run_tenant(&state, fmt, rid, &caller)?;
+        } else {
+            ensure_session_tenant(&state, fmt, &existing.session_id, &caller)?;
+        }
+    }
     let gate = state
         .orchestrator
         .hitl_broker()
@@ -367,6 +422,7 @@ struct ForkSessionJson {
 
 async fn fork_session_inner(
     state: ServerState,
+    caller: CallerScope,
     path_sid: Option<String>,
     headers: HeaderMap,
     body: Bytes,
@@ -385,6 +441,7 @@ async fn fork_session_inner(
             j.max_lineage_depth,
         ),
     };
+    ensure_session_tenant(&state, fmt, &parent_id, &caller)?;
     let cp = state
         .orchestrator
         .session_coordinator()
@@ -396,19 +453,21 @@ async fn fork_session_inner(
 
 pub(crate) async fn fork_session_http(
     State(state): State<ServerState>,
+    Extension(caller): Extension<CallerScope>,
     Path(id): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> NegResult<Response> {
-    fork_session_inner(state, Some(id), headers, body).await
+    fork_session_inner(state, caller, Some(id), headers, body).await
 }
 
 pub(crate) async fn fork_session_rpc(
     State(state): State<ServerState>,
+    Extension(caller): Extension<CallerScope>,
     headers: HeaderMap,
     body: Bytes,
 ) -> NegResult<Response> {
-    fork_session_inner(state, None, headers, body).await
+    fork_session_inner(state, caller, None, headers, body).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -423,6 +482,7 @@ struct RewindSessionJson {
 
 async fn rewind_session_inner(
     state: ServerState,
+    caller: CallerScope,
     path_sid: Option<String>,
     headers: HeaderMap,
     body: Bytes,
@@ -433,6 +493,7 @@ async fn rewind_session_inner(
         Ok(p) => (p.session_id, p.target_turn, p.restore_workspace_ref),
         Err(j) => (path_sid.or(j.session_id).unwrap_or_default(), j.target_turn, j.restore_workspace_ref),
     };
+    ensure_session_tenant(&state, fmt, &sid, &caller)?;
     let cp = state
         .orchestrator
         .session_coordinator()
@@ -444,19 +505,21 @@ async fn rewind_session_inner(
 
 pub(crate) async fn rewind_session_http(
     State(state): State<ServerState>,
+    Extension(caller): Extension<CallerScope>,
     Path(id): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> NegResult<Response> {
-    rewind_session_inner(state, Some(id), headers, body).await
+    rewind_session_inner(state, caller, Some(id), headers, body).await
 }
 
 pub(crate) async fn rewind_session_rpc(
     State(state): State<ServerState>,
+    Extension(caller): Extension<CallerScope>,
     headers: HeaderMap,
     body: Bytes,
 ) -> NegResult<Response> {
-    rewind_session_inner(state, None, headers, body).await
+    rewind_session_inner(state, caller, None, headers, body).await
 }
 
 #[derive(Debug, Deserialize)]
