@@ -347,6 +347,13 @@ CREATE TABLE IF NOT EXISTS queued_session_messages (
     created_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_queued_msgs_session ON queued_session_messages(session_id, created_at_ms ASC);
+
+CREATE TABLE IF NOT EXISTS runtime_snapshots (
+    snapshot_key TEXT PRIMARY KEY,
+    version INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
 ";
 
 pub(super) fn db_err(e: rusqlite::Error) -> SwarmError {

@@ -18,7 +18,7 @@ use agent_swarm_core::{
     PermissionScope, QueuedMessageDelivery, Result, SessionAttentionState, SessionId, SwarmError, SwarmEvent,
     SwarmEventKind, TaskId, canonical_tool_input_digest, now_ms, should_deliver_queued_message,
 };
-use agent_swarm_harnesses::driver::{PermissionHook, PermissionOption, PermissionRequest};
+use agent_swarm_harnesses::driver::{PermissionDecisionFuture, PermissionHook, PermissionOption, PermissionRequest};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -572,6 +572,44 @@ impl HitlBroker {
         count
     }
 
+    /// Evict a single pending permission request when its async waiter future is
+    /// cancelled or timed out before a human or coordinator resolves it.
+    pub fn cancel_pending_request(&self, request_id: &str, reason: &str) -> bool {
+        let trimmed = if reason.trim().is_empty() { "permission waiter cancelled" } else { reason.trim() };
+        let actor = ApprovalActor::Coordinator { coordinator_id: "permission_waiter_cancelled".into() };
+        let evicted = {
+            let mut inner = self.inner.lock();
+            match inner.gate.deny_with_reason(request_id, &actor, trimmed) {
+                Ok(denial) => {
+                    let tx = inner.waiters.remove(request_id);
+                    inner.task_ids.remove(request_id);
+                    let sid = SessionId::new(denial.session_id.clone());
+                    if inner.gate.list_pending_for_session(sid.as_str()).is_empty()
+                        && inner.attention.get(&sid) == Some(&SessionAttentionState::NeedsPermission)
+                    {
+                        inner.attention.insert(sid, SessionAttentionState::RunningTool);
+                    }
+                    Some((denial, tx))
+                }
+                Err(_) => None,
+            }
+        };
+        if let Some((denial, tx)) = evicted {
+            let _ = self.store.resolve_permission_request(
+                &denial.request_id,
+                "cancelled",
+                &serde_json::to_value(&denial).unwrap_or(Value::Null),
+                now_ms(),
+            );
+            if let Some(tx) = tx {
+                let _ = tx.send(PermissionResolution::Denied { denial });
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     /// Whether `session_id` currently has any pending permission requests.
     #[must_use]
     pub fn has_pending_permissions(&self, session_id: &SessionId) -> bool {
@@ -584,9 +622,9 @@ impl HitlBroker {
         self.inner.lock().queued_messages.get(session_id).map(|q| q.iter().cloned().collect()).unwrap_or_default()
     }
 
-    /// Build a [`PermissionHook`] adapter bound to this broker and an optional
-    /// task/tenant scope so ACP tool permission requests park on `PermissionGate`
-    /// inside `acp.rs`'s `spawn_blocking` handler.
+    /// Build an async-native [`PermissionHook`] adapter bound to this broker
+    /// and an optional task/tenant scope so ACP tool permission requests await
+    /// `PermissionGate` directly on the Tokio runtime without blocking threads.
     #[must_use]
     pub fn permission_hook(
         self: &Arc<Self>,
@@ -603,15 +641,45 @@ impl HitlBroker {
     }
 }
 
-/// [`PermissionHook`] implementation bridging synchronous `decide()` (executed
-/// inside `tokio::task::spawn_blocking` by `acp.rs`) to [`HitlBroker`]'s
-/// `oneshot`-backed async [`PermissionGate`].
+/// Async-native [`PermissionHook`] bridging ACP permission requests directly to
+/// [`HitlBroker`]'s `oneshot`-backed [`PermissionGate`] without blocking worker
+/// threads. Also supports synchronous `decide()` fallback for direct sync callers.
 #[derive(Debug)]
 struct HitlPermissionHook {
     broker: Arc<HitlBroker>,
     task_id: Option<String>,
     tenant_id: Option<String>,
     fallback_hook: Option<Arc<dyn PermissionHook>>,
+}
+
+enum PreparedPermission {
+    Immediate(Option<String>),
+    Pending { request_id: String, rx: oneshot::Receiver<PermissionResolution> },
+}
+
+struct PendingRequestDropGuard {
+    broker: Arc<HitlBroker>,
+    request_id: String,
+    armed: bool,
+}
+
+impl PendingRequestDropGuard {
+    fn new(broker: Arc<HitlBroker>, request_id: String) -> Self {
+        Self { broker, request_id, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingRequestDropGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ =
+                self.broker.cancel_pending_request(&self.request_id, "async permission waiter dropped or timed out");
+        }
+    }
 }
 
 fn pick_option(options: &[PermissionOption], kinds: &[&str]) -> Option<String> {
@@ -623,16 +691,8 @@ fn pick_option(options: &[PermissionOption], kinds: &[&str]) -> Option<String> {
     None
 }
 
-impl PermissionHook for HitlPermissionHook {
-    fn decide(&self, request: &PermissionRequest) -> Option<String> {
-        // Optional fast-path static policy (e.g. AllowReadOnlyAndMcpPolicy for safe reads).
-        if let Some(ref fb) = self.fallback_hook {
-            if let Some(opt_id) = fb.decide(request) {
-                if request.options.iter().any(|o| o.option_id == opt_id && o.kind == "allow_once") {
-                    return Some(opt_id);
-                }
-            }
-        }
+impl HitlPermissionHook {
+    fn prepare_permission_after_fast_path(&self, request: &PermissionRequest) -> PreparedPermission {
         let command = request
             .raw
             .get("command")
@@ -653,27 +713,79 @@ impl PermissionHook for HitlPermissionHook {
             false,
         ) {
             tracing::warn!(session = %request.session_id, tool = %request.tool, %err, "Cedar denied tool before HITL");
-            return pick_option(&request.options, &["reject_once", "reject_always"]);
+            return PreparedPermission::Immediate(pick_option(&request.options, &["reject_once", "reject_always"]));
         }
 
-        let enqueued = match self.broker.enqueue_permission(
+        match self.broker.enqueue_permission(
             &request.session_id,
             self.task_id.clone(),
             &request.tool,
             &request.raw,
             command,
         ) {
-            Ok(Some((_, rx))) => rx,
-            Ok(None) => return pick_option(&request.options, &["allow_once", "reject_once"]),
-            Err(_) => return pick_option(&request.options, &["reject_once", "reject_always"]),
-        };
+            Ok(Some((view, rx))) => PreparedPermission::Pending { request_id: view.request_id, rx },
+            Ok(None) => PreparedPermission::Immediate(pick_option(&request.options, &["allow_once", "reject_once"])),
+            Err(_) => PreparedPermission::Immediate(pick_option(&request.options, &["reject_once", "reject_always"])),
+        }
+    }
 
-        match enqueued.blocking_recv() {
-            Ok(PermissionResolution::Approved { .. }) => pick_option(&request.options, &["allow_once", "allow_always"]),
-            Ok(PermissionResolution::Denied { .. }) | Err(_) => {
-                pick_option(&request.options, &["reject_once", "reject_always"])
+    fn resolve_outcome(
+        options: &[PermissionOption],
+        outcome: std::result::Result<PermissionResolution, oneshot::error::RecvError>,
+    ) -> Option<String> {
+        match outcome {
+            Ok(PermissionResolution::Approved { .. }) => pick_option(options, &["allow_once", "allow_always"]),
+            Ok(PermissionResolution::Denied { .. }) | Err(_) => pick_option(options, &["reject_once", "reject_always"]),
+        }
+    }
+}
+
+impl PermissionHook for HitlPermissionHook {
+    fn is_async(&self) -> bool {
+        true
+    }
+
+    fn decide(&self, request: &PermissionRequest) -> Option<String> {
+        // Optional fast-path static policy (e.g. AllowReadOnlyAndMcpPolicy for safe reads).
+        if let Some(ref fb) = self.fallback_hook {
+            if let Some(opt_id) = fb.decide(request) {
+                if request.options.iter().any(|o| o.option_id == opt_id && o.kind == "allow_once") {
+                    return Some(opt_id);
+                }
             }
         }
+        match self.prepare_permission_after_fast_path(request) {
+            PreparedPermission::Immediate(opt) => opt,
+            PreparedPermission::Pending { request_id, rx } => {
+                let mut guard = PendingRequestDropGuard::new(Arc::clone(&self.broker), request_id);
+                let out = Self::resolve_outcome(&request.options, rx.blocking_recv());
+                guard.disarm();
+                out
+            }
+        }
+    }
+
+    fn decide_async<'a>(&'a self, request: &'a PermissionRequest) -> PermissionDecisionFuture<'a> {
+        Box::pin(async move {
+            // Optional fast-path policy (async or sync). Only explicit allow_once bypasses HITL.
+            if let Some(ref fb) = self.fallback_hook {
+                let fast_opt = if fb.is_async() { fb.decide_async(request).await } else { fb.decide(request) };
+                if let Some(opt_id) = fast_opt {
+                    if request.options.iter().any(|o| o.option_id == opt_id && o.kind == "allow_once") {
+                        return Some(opt_id);
+                    }
+                }
+            }
+            match self.prepare_permission_after_fast_path(request) {
+                PreparedPermission::Immediate(opt) => opt,
+                PreparedPermission::Pending { request_id, rx } => {
+                    let mut guard = PendingRequestDropGuard::new(Arc::clone(&self.broker), request_id);
+                    let out = Self::resolve_outcome(&request.options, rx.await);
+                    guard.disarm();
+                    out
+                }
+            }
+        })
     }
 
     fn scope_to_session(
@@ -792,5 +904,55 @@ mod tests {
         let drained = broker.drain_deliverable_messages(&sid, true);
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].content, "also run lint");
+    }
+
+    #[tokio::test]
+    async fn hitl_permission_hook_is_async_and_cleans_up_on_drop() {
+        let store = Arc::new(OrchestratorStateStore::open_in_memory().unwrap());
+        let policy = Arc::new(PolicyEnforcer::new(None, 4).unwrap());
+        let broker = Arc::new(HitlBroker::new(Arc::clone(&store), policy).unwrap());
+        let hook = broker.permission_hook(Some(TaskId::new("tsk-async-1")), Some("tenant-a".into()), None);
+        assert!(hook.is_async(), "HitlPermissionHook must advertise async execution to avoid spawn_blocking");
+
+        let sid = SessionId::new("ses-async-hook");
+        let req = PermissionRequest {
+            session_id: sid.clone(),
+            tool: "shell".into(),
+            options: vec![
+                PermissionOption { option_id: "opt-allow".into(), kind: "allow_once".into(), name: "Allow".into() },
+                PermissionOption { option_id: "opt-deny".into(), kind: "reject_once".into(), name: "Deny".into() },
+            ],
+            raw: json!({"command": "cargo check"}),
+        };
+
+        // 1. Resolve via async `decide_async` on the current single-threaded runtime (would deadlock if blocking_recv ran).
+        let hook_clone = Arc::clone(&hook);
+        let req_clone = req.clone();
+        let waiter = tokio::spawn(async move { hook_clone.decide_async(&req_clone).await });
+        tokio::task::yield_now().await;
+        let pending = broker.list_pending_permissions(Some(sid.as_str()));
+        assert_eq!(pending.len(), 1);
+        broker
+            .approve_permission(PermissionApproval {
+                request_id: pending[0].request_id.clone(),
+                actor: ApprovalActor::HumanUi { ui_nonce: pending[0].ui_nonce.clone() },
+                input_digest: pending[0].input_digest.clone(),
+                scope: PermissionScope::Once,
+            })
+            .unwrap();
+        assert_eq!(waiter.await.unwrap().as_deref(), Some("opt-allow"));
+
+        // 2. Dropping a timed-out `decide_async` future must evict the pending entry cleanly.
+        let req2 = PermissionRequest { raw: json!({"command": "echo hi"}), ..req };
+        let timed_out = tokio::time::timeout(std::time::Duration::from_millis(20), hook.decide_async(&req2)).await;
+        assert!(timed_out.is_err(), "unresolved request should time out");
+        assert!(
+            broker.list_pending_permissions(Some(sid.as_str())).is_empty(),
+            "drop guard must evict pending permission from HitlBroker"
+        );
+        assert!(
+            store.load_pending_permissions().unwrap().is_empty(),
+            "drop guard must resolve pending permission in SQLite WAL"
+        );
     }
 }

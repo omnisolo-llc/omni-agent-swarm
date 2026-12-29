@@ -630,3 +630,262 @@ async fn worktree_provisioner_and_hitl_broker_enforce_proof_and_actor_invariants
 
     orch.shutdown(Duration::from_secs(2)).await;
 }
+
+#[tokio::test]
+async fn sentinel_provider_routes_wire_through_orchestrator_and_swap_surrogates() {
+    use agent_swarm_harnesses::custom::CustomCliConfig;
+    use agent_swarm_sandbox::{Cidr, ProviderRoute};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Real local upstream HTTP listener echoing Authorization header back to verify
+    // both outbound surrogate -> real swap and inbound real -> redacted scrubbing.
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let real_secret = "sk-live-canary-orchestrator-route-secret-9988";
+    let upstream_task = tokio::spawn(async move {
+        let (mut sock, _) = upstream.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = sock.read(&mut buf).await.unwrap();
+        let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let body = format!("echoed={real_secret}");
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        req_text
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let custom_kind = HarnessKind::Custom("route-client".into());
+    let slot = AuthSlot::new("slot-route", "custom:route-client", "acct@example.test", PayerMode::ByokApi)
+        .with_env("OPENAI_API_KEY", real_secret);
+    let pool = Arc::new(AuthPool::new(PoolStrategy::default(), vec![slot]));
+
+    let mut reg = HarnessRegistry::new();
+    let client_cmd = r#"
+set -e
+python3 - "$HTTP_PROXY" "$OPENAI_API_KEY" << 'PY'
+import sys, urllib.parse, http.client
+proxy_url, key = sys.argv[1], sys.argv[2]
+assert key.startswith("swarm_sur_"), f"expected surrogate in sandbox env, got {key!r}"
+p = urllib.parse.urlparse(proxy_url)
+conn = http.client.HTTPConnection(p.hostname, p.port, timeout=10)
+conn.request("GET", "/custom-llm/v1/models", headers={"Host": p.netloc, "Authorization": f"Bearer {key}", "Connection": "close"})
+resp = conn.getresponse()
+body = resp.read().decode("utf-8", "replace")
+print(f"status={resp.status} body={body}")
+PY
+"#;
+    reg.register(Arc::new(CustomCliDriver::new(CustomCliConfig::one_shot(
+        "route-client",
+        "sh",
+        vec!["-c".into(), client_cmd.into()],
+    ))));
+    let provider = Arc::new(LocalProcessProvider::new(LocalProcessConfig::new(state_dir.join("sb"))).unwrap());
+    let mut cfg = OrchestratorConfig { state_dir: Some(state_dir.clone()), ..OrchestratorConfig::default() };
+    cfg.sentinel.enabled = true;
+    cfg.sentinel.enable_default_provider_routes = true;
+    cfg.sentinel.provider_routes.push(ProviderRoute::new("/custom-llm", format!("http://{upstream_addr}")));
+    cfg.sentinel.allow_private_for_tests.push("127.0.0.1/32".parse::<Cidr>().unwrap());
+    cfg.sentinel.surrogate_hosts.insert("OPENAI_API_KEY".into(), vec!["127.0.0.1".into()]);
+
+    let orch = SwarmOrchestrator::builder()
+        .registry(reg)
+        .provider(provider)
+        .auth_pool(pool)
+        .ledger(Arc::new(UsageLedger::new()))
+        .config(cfg)
+        .build()
+        .unwrap();
+
+    let base_url = orch.sentinel_provider_base_url("/custom-llm").expect("sentinel provider base URL");
+    assert!(base_url.ends_with("/custom-llm"));
+    assert!(orch.sentinel_provider_base_url("/openai").unwrap().ends_with("/openai"));
+
+    // Run real sandboxed task that hits Sentinel's `/custom-llm/v1/models` provider route.
+    let res = orch.run(TaskRequest::new(custom_kind, "call provider route")).await.unwrap();
+
+    let seen_by_upstream = upstream_task.await.unwrap();
+    assert!(
+        seen_by_upstream.contains("GET /v1/models HTTP/1.1"),
+        "route prefix must be stripped before upstream forward: {seen_by_upstream}"
+    );
+    assert!(
+        seen_by_upstream.contains(&format!("Authorization: Bearer {real_secret}")),
+        "Sentinel provider route must swap surrogate for real secret upstream"
+    );
+    assert!(res.output.contains("status=200"), "expected 200 OK from provider route, got: {}", res.output);
+    assert!(!res.output.contains(real_secret), "Sentinel must mask real secret echoed in response: {}", res.output);
+
+    orch.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn maintenance_enforces_conservative_evaluate_hibernation_guards() {
+    use agent_swarm_harnesses::{HibernationBlockReason, HibernationDecision};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let orch = build_mock_orchestrator(
+        &state_dir,
+        Arc::new(AuthPool::new(PoolStrategy::default(), vec![])),
+        Arc::new(UsageLedger::new()),
+        |cfg| {
+            cfg.session_idle_ttl_ms = 25;
+        },
+    );
+
+    let req = TaskRequest::new(HarnessKind::Custom("echo".into()), "hello").with_policy(SessionPolicy::fresh_session());
+    let res = orch.run(req).await.unwrap();
+    assert!(res.output.contains("hello"), "unexpected echo output: {}", res.output);
+    let sid = res.session_id.clone();
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // 1. Pending HITL permission blocks hibernation even after TTL elapsed.
+    let (pv, _rx) = orch
+        .hitl_broker()
+        .enqueue_permission(&sid, None, "shell", &json!({"cmd": "ls"}), Some("ls".into()))
+        .unwrap()
+        .unwrap();
+    match orch.evaluate_session_hibernation(&sid, now_ms()).expect("live session") {
+        HibernationDecision::Ineligible { reasons } => {
+            assert!(
+                reasons.iter().any(|r| matches!(r, HibernationBlockReason::PendingPermissions { count: 1 })),
+                "expected PendingPermissions block, got {reasons:?}"
+            );
+        }
+        other => panic!("expected Ineligible while permission pending, got {other:?}"),
+    }
+    let m1 = orch.run_maintenance().await.unwrap();
+    assert_eq!(m1.idle_evicted, 0, "session with pending permission must not be hibernated");
+
+    // Approve permission so only unsettled dispatch guard is tested next.
+    orch.hitl_broker()
+        .approve_permission(PermissionApproval {
+            request_id: pv.request_id,
+            actor: ApprovalActor::HumanUi { ui_nonce: pv.ui_nonce },
+            input_digest: pv.input_digest,
+            scope: PermissionScope::Once,
+        })
+        .unwrap();
+    orch.hitl_broker().set_attention_state(&sid, agent_swarm_core::SessionAttentionState::Completed);
+
+    // 2. Unsettled dispatch in SQLite WAL blocks hibernation.
+    orch.session_coordinator()
+        .register_dispatch(agent_swarm_orchestrator::DispatchRegistration {
+            dispatch_id: "disp-unsettled-hib".into(),
+            run_id: None,
+            task_id: "tsk-unsettled-hib".into(),
+            session_id: sid.as_str().to_owned(),
+            slot_id: "slot-hib".into(),
+            fence: FenceToken(1),
+            spawn_depth: 0,
+        })
+        .unwrap();
+    match orch.evaluate_session_hibernation(&sid, now_ms()).expect("live session") {
+        HibernationDecision::Ineligible { reasons } => {
+            assert!(
+                reasons.iter().any(|r| matches!(r, HibernationBlockReason::UnsettledDispatch { count: 1 })),
+                "expected UnsettledDispatch block, got {reasons:?}"
+            );
+        }
+        other => panic!("expected Ineligible while dispatch unsettled, got {other:?}"),
+    }
+    let m2 = orch.run_maintenance().await.unwrap();
+    assert_eq!(m2.idle_evicted, 0, "session with unsettled dispatch must not be hibernated");
+
+    // Settle the dispatch -> session is now eligible and hibernated on next maintenance pass.
+    orch.session_coordinator()
+        .settle_and_end_dispatch("disp-unsettled-hib", agent_swarm_core::DispatchOutcome::Succeeded)
+        .unwrap();
+    assert!(
+        orch.evaluate_session_hibernation(&sid, now_ms()).expect("live session").is_eligible(),
+        "session should be eligible once all guards clear and TTL elapsed"
+    );
+    let m3 = orch.run_maintenance().await.unwrap();
+    assert_eq!(m3.idle_evicted, 1, "eligible idle session must be hibernated");
+
+    orch.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn versioned_ledger_and_auth_pool_snapshots_roundtrip_across_sqlite_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let secret = "sk-ant-canary-never-in-sqlite-snapshot-7766";
+    let scope = BudgetScope::new("tenant-snap", PayerMode::ManagedApi);
+
+    let ledger1 = Arc::new(UsageLedger::new());
+    ledger1.set_budget(scope.clone(), 50_000);
+    for _ in 0..3 {
+        let r = ledger1.reserve(&scope, 2_000).unwrap();
+        ledger1.commit(
+            r,
+            &agent_swarm_core::Usage {
+                input_tokens: 100,
+                output_tokens: 40,
+                cached_input_tokens: 20,
+                cost_micro_usd: 1_250,
+            },
+        );
+    }
+
+    let slot_used = AuthSlot::new("slot-snap-used", "custom:echo", "used@example.test", PayerMode::ManagedApi)
+        .with_env("API_KEY", secret);
+    let slot_cool = AuthSlot::new("slot-snap-cool", "custom:echo", "cool@example.test", PayerMode::ManagedApi)
+        .with_env("API_KEY", secret);
+    let pool1 = Arc::new(AuthPool::new(PoolStrategy::default(), vec![slot_used.clone(), slot_cool.clone()]));
+    let now = now_ms();
+    let lease = pool1.acquire_slot("slot-snap-used", now).unwrap();
+    pool1.release(&lease);
+    pool1.record_usage("slot-snap-used", 73.5, Some(now + 120_000));
+    pool1.mark_exhausted(
+        "slot-snap-cool",
+        &QuotaFrame {
+            retry_after_ms: 90_000,
+            reset_at_ms: now + 90_000,
+            clamped: false,
+            reason: "429 snapshot test".into(),
+        },
+        now,
+    );
+
+    let orch1 = build_mock_orchestrator(&state_dir, pool1, ledger1, |_| {});
+    orch1.persist_runtime_snapshots();
+    orch1.shutdown(Duration::from_secs(2)).await;
+
+    // Verify raw SQLite bytes contain zero credential secret material.
+    let db_bytes = std::fs::read(state_dir.join("orchestrator.db")).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&db_bytes).contains(secret),
+        "AuthPoolCooldownSnapshot persisted to SQLite must NEVER contain credential secrets"
+    );
+
+    // Restart with fresh AuthPool and UsageLedger; verify full versioned snapshot restoration.
+    let pool2 = Arc::new(AuthPool::new(PoolStrategy::default(), vec![slot_used, slot_cool]));
+    let ledger2 = Arc::new(UsageLedger::new());
+    let orch2 = build_mock_orchestrator(&state_dir, Arc::clone(&pool2), Arc::clone(&ledger2), |_| {});
+
+    let restored_scope = ledger2.snapshot().into_iter().find(|s| s.scope == scope).expect("restored ledger scope");
+    assert_eq!(restored_scope.budget_micro_usd, Some(50_000));
+    assert_eq!(restored_scope.spent_micro_usd, 3_750);
+    assert_eq!(restored_scope.input_tokens, 300);
+    assert_eq!(restored_scope.output_tokens, 120);
+    assert_eq!(restored_scope.cached_input_tokens, 60);
+    assert_eq!(restored_scope.tasks, 3, "versioned LedgerPersistenceSnapshot must preserve exact task count");
+
+    let status2 = pool2.status(now_ms());
+    let used_status = status2.iter().find(|s| s.slot_id == "slot-snap-used").expect("restored used slot");
+    assert!((used_status.used_pct - 73.5).abs() < 0.01, "used_pct must restore accurately: {used_status:?}");
+    assert_eq!(used_status.total_leases, 1);
+
+    let cool_status = status2.iter().find(|s| s.slot_id == "slot-snap-cool").expect("restored cooled slot");
+    assert_eq!(cool_status.exhaustions, 1);
+    assert!(cool_status.cooldown_until_ms.is_some(), "active cooldown must remain enforced after restart");
+
+    orch2.shutdown(Duration::from_secs(2)).await;
+}

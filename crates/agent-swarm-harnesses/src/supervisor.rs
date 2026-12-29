@@ -171,6 +171,18 @@ impl SessionSupervisor {
         self.ring.lock().next_seq
     }
 
+    /// Number of currently attached live event viewers (`subscribe*` receivers).
+    #[must_use]
+    pub fn active_subscribers(&self) -> usize {
+        self.tx.receiver_count()
+    }
+
+    /// Native CLI/ACP resume handle if the session is currently idle and exposes one.
+    #[must_use]
+    pub fn try_native_handle(&self) -> Option<String> {
+        self.slot.try_lock().ok().and_then(|g| g.as_ref().and_then(|s| s.session.native_handle()))
+    }
+
     /// Seed the transcript (e.g. from an imported capsule).
     pub fn seed_transcript(&self, turns: Vec<CapsuleTurn>) {
         let mut t = self.transcript.lock();

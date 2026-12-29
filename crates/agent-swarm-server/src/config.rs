@@ -4,7 +4,7 @@ use agent_swarm_core::{McpServerSpec, PayerMode, PermissionMode, Result, SwarmEr
 use agent_swarm_harnesses::custom::{CustomCliConfig, CustomCliDriver};
 use agent_swarm_harnesses::{
     AcpV1Config, AcpV1Driver, ClaudeCodeConfig, ClaudeCodeDriver, CodexConfig, CodexDriver, DirectApiConfig,
-    DirectApiDriver, HarnessRegistry, OpenCodeDriver,
+    DirectApiDriver, GooseConfig, GooseDriver, HarnessRegistry, OpenCodeDriver,
 };
 use agent_swarm_orchestrator::{
     BurstPolicy, ElasticBurstController, OrchestratorConfig, OrchestratorModeConfig, OrchestratorSentinelConfig,
@@ -65,6 +65,24 @@ pub enum HarnessEntry {
         /// Program (default `opencode`).
         #[serde(default)]
         program: Option<String>,
+    },
+    /// Goose CLI (ACP mode, `goose acp`).
+    Goose {
+        /// Program (default `goose`).
+        #[serde(default)]
+        program: Option<String>,
+        /// Optional default `GOOSE_PROVIDER` injected when absent from session env.
+        #[serde(default)]
+        default_provider: Option<String>,
+        /// Optional default `GOOSE_MODEL` injected when absent from session env/model.
+        #[serde(default)]
+        default_model: Option<String>,
+        /// Extra workspace directories passed in ACP `session/new`/`session/load`.
+        #[serde(default)]
+        additional_dirs: Vec<String>,
+        /// Explicit subdirectories (or canonical paths) the ACP `fs/read_text_file` bridge may read outside workspace.
+        #[serde(default)]
+        allowed_read_subpaths: Vec<String>,
     },
     /// Direct OpenAI-compatible HTTP API (`/v1/responses` & `/v1/chat/completions`).
     DirectApi(Box<DirectApiConfig>),
@@ -566,6 +584,22 @@ pub fn register_cli_driver(reg: &mut HarnessRegistry, entry: &HarnessEntry) -> R
             };
             reg.register(Arc::new(driver));
         }
+        HarnessEntry::Goose { program, default_provider, default_model, additional_dirs, allowed_read_subpaths } => {
+            let mut acp_cfg = match program {
+                Some(p) => AcpV1Config::new(p.clone(), vec!["acp".to_owned()]).with_name("goose"),
+                None => GooseDriver::default_config(),
+            };
+            acp_cfg.additional_dirs = additional_dirs.clone();
+            acp_cfg.allowed_read_subpaths = allowed_read_subpaths.clone();
+            let mut gcfg = GooseConfig::from_acp(acp_cfg);
+            if let Some(provider) = default_provider {
+                gcfg = gcfg.with_provider(provider.clone());
+            }
+            if let Some(model) = default_model {
+                gcfg = gcfg.with_model(model.clone());
+            }
+            reg.register(Arc::new(GooseDriver::with_goose_config(gcfg)));
+        }
         HarnessEntry::DirectApi(cfg) => {
             reg.register(Arc::new(DirectApiDriver::new((**cfg).clone())));
         }
@@ -602,15 +636,17 @@ mod tests {
     #[test]
     fn registers_real_cli_drivers() {
         let c: DaemonConfig = serde_json::from_str(
-            r#"{"harnesses":[{"type":"codex"},{"type":"claude_code","program":"/opt/claude"},{"type":"open_code"},{"type":"acp_v1","program":"goose","args":["acp"]}]}"#,
+            r#"{"harnesses":[{"type":"codex"},{"type":"claude_code","program":"/opt/claude"},{"type":"open_code"},{"type":"goose","default_provider":"openai","default_model":"gpt-5"},{"type":"acp_v1","program":"goose","args":["acp"]}]}"#,
         )
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let reg = c.registry(dir.path()).unwrap();
         let kinds = reg.kinds();
-        for k in ["codex", "claude_code", "open_code", "acp_v1"] {
+        for k in ["codex", "claude_code", "open_code", "goose", "acp_v1"] {
             assert!(kinds.iter().any(|h| h.as_wire() == k), "{k} registered");
         }
+        let goose_caps = reg.capabilities(&agent_swarm_core::HarnessKind::Goose).expect("goose capabilities");
+        assert!(goose_caps.streaming && goose_caps.native_resume && goose_caps.permission_requests);
     }
 
     #[test]

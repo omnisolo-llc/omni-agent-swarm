@@ -6,7 +6,7 @@ use agent_swarm_core::{
     DEFAULT_MAX_NESTED_SPAWN_DEPTH, HarnessKind, McpServerSpec, PayerMode, PermissionMode, Result, SandboxTier,
     SwarmError, WorktreeBatchConfig,
 };
-use agent_swarm_sandbox::{Cidr, TierPolicy};
+use agent_swarm_sandbox::{Cidr, ProviderRoute, TierPolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -39,6 +39,18 @@ pub struct OrchestratorSentinelConfig {
     /// Mapping of auth-slot env variable name (e.g. `OPENAI_API_KEY`) to
     /// allowed upstream host domain suffixes for surrogate token swapping.
     pub surrogate_hosts: BTreeMap<String, Vec<String>>,
+    /// Register built-in per-provider loopback reverse-proxy routes
+    /// (`/openai`, `/anthropic`, `/gemini`) on the embedded Sentinel proxy.
+    #[serde(default)]
+    pub enable_default_provider_routes: bool,
+    /// Additional (or overriding) per-provider loopback reverse-proxy routes
+    /// forwarded to [`SentinelConfig::provider_routes`](agent_swarm_sandbox::SentinelConfig::provider_routes).
+    #[serde(default)]
+    pub provider_routes: Vec<ProviderRoute>,
+    /// Additional DER-encoded CA root certificates trusted for upstream TLS
+    /// connections on `provider_routes` (tests/enterprise CAs; never deserialized from JSON).
+    #[serde(default, skip_serializing, skip_deserializing)]
+    pub custom_root_certs_der: Vec<Vec<u8>>,
 }
 
 impl Default for OrchestratorSentinelConfig {
@@ -52,6 +64,9 @@ impl Default for OrchestratorSentinelConfig {
             blocked_domains: None,
             allow_private_for_tests: Vec::new(),
             surrogate_hosts: BTreeMap::new(),
+            enable_default_provider_routes: false,
+            provider_routes: Vec::new(),
+            custom_root_certs_der: Vec::new(),
         }
     }
 }

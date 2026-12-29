@@ -10,7 +10,7 @@ use super::{
 use agent_swarm_core::{
     FenceToken, LivenessProof, PendingPermissionRequest, Result, SessionCapsule, SessionId, SwarmError, now_ms,
 };
-use agent_swarm_quota::{BudgetScope, ScopeSnapshot, SlotStatus};
+use agent_swarm_quota::{AuthPoolCooldownSnapshot, BudgetScope, LedgerPersistenceSnapshot, ScopeSnapshot, SlotStatus};
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -425,6 +425,133 @@ impl OrchestratorStateStore {
             out.push(row.map_err(db_err)?);
         }
         Ok(out)
+    }
+
+    /// Persist a versioned [`LedgerPersistenceSnapshot`] into SQLite WAL and
+    /// keep the relational `usage_ledger` table synchronized in the same transaction.
+    pub fn save_ledger_persistence_snapshot(&self, snapshot: &LedgerPersistenceSnapshot) -> Result<()> {
+        let ts = now_ms() as i64;
+        let payload_json = serde_json::to_string(snapshot)
+            .map_err(|e| SwarmError::InvalidRequest(format!("ledger snapshot serialize error: {e}")))?;
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO runtime_snapshots (snapshot_key, version, payload_json, updated_at_ms) \
+                 VALUES ('usage_ledger', ?1, ?2, ?3) \
+                 ON CONFLICT(snapshot_key) DO UPDATE SET \
+                 version = excluded.version, payload_json = excluded.payload_json, \
+                 updated_at_ms = excluded.updated_at_ms",
+                params![i64::from(snapshot.version), payload_json, ts],
+            )
+            .map_err(db_err)?;
+            for snap in &snapshot.scopes {
+                tx.execute(
+                    "INSERT INTO usage_ledger (tenant, payer, budget_micro_usd, spent_micro_usd, \
+                     input_tokens, output_tokens, cached_input_tokens, tasks, updated_at_ms) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                     ON CONFLICT(tenant, payer) DO UPDATE SET \
+                     budget_micro_usd = COALESCE(excluded.budget_micro_usd, usage_ledger.budget_micro_usd), \
+                     spent_micro_usd = excluded.spent_micro_usd, \
+                     input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens, \
+                     cached_input_tokens = excluded.cached_input_tokens, tasks = excluded.tasks, \
+                     updated_at_ms = excluded.updated_at_ms",
+                    params![
+                        snap.scope.tenant,
+                        payer_to_str(snap.scope.payer),
+                        snap.budget_micro_usd.map(|v| v as i64),
+                        snap.spent_micro_usd as i64,
+                        snap.input_tokens as i64,
+                        snap.output_tokens as i64,
+                        snap.cached_input_tokens as i64,
+                        snap.tasks as i64,
+                        ts,
+                    ],
+                )
+                .map_err(db_err)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Load the persisted versioned [`LedgerPersistenceSnapshot`], if present.
+    pub fn load_ledger_persistence_snapshot(&self) -> Result<Option<LedgerPersistenceSnapshot>> {
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row("SELECT payload_json FROM runtime_snapshots WHERE snapshot_key = 'usage_ledger'", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(db_err)?;
+        match raw {
+            Some(json) => {
+                let snap = serde_json::from_str::<LedgerPersistenceSnapshot>(&json)
+                    .map_err(|e| SwarmError::InvalidRequest(format!("ledger snapshot deserialize error: {e}")))?;
+                Ok(Some(snap))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Persist a versioned [`AuthPoolCooldownSnapshot`] (strictly zero secrets)
+    /// into SQLite WAL and keep `auth_pool_cooldowns` synchronized in the same transaction.
+    pub fn save_auth_pool_cooldown_snapshot(&self, snapshot: &AuthPoolCooldownSnapshot) -> Result<()> {
+        let ts = now_ms() as i64;
+        let payload_json = serde_json::to_string(snapshot)
+            .map_err(|e| SwarmError::InvalidRequest(format!("auth cooldown snapshot serialize error: {e}")))?;
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO runtime_snapshots (snapshot_key, version, payload_json, updated_at_ms) \
+                 VALUES ('auth_pool_cooldowns', ?1, ?2, ?3) \
+                 ON CONFLICT(snapshot_key) DO UPDATE SET \
+                 version = excluded.version, payload_json = excluded.payload_json, \
+                 updated_at_ms = excluded.updated_at_ms",
+                params![i64::from(snapshot.version), payload_json, ts],
+            )
+            .map_err(db_err)?;
+            for s in &snapshot.slots {
+                tx.execute(
+                    "INSERT INTO auth_pool_cooldowns (slot_id, provider, used_pct, \
+                     cooldown_until_ms, reset_at_ms, exhaustions, updated_at_ms) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                     ON CONFLICT(slot_id) DO UPDATE SET \
+                     provider = excluded.provider, used_pct = excluded.used_pct, \
+                     cooldown_until_ms = excluded.cooldown_until_ms, reset_at_ms = excluded.reset_at_ms, \
+                     exhaustions = excluded.exhaustions, updated_at_ms = excluded.updated_at_ms",
+                    params![
+                        s.slot_id,
+                        s.provider,
+                        s.used_pct,
+                        s.cooldown_until_ms.map(|v| v as i64),
+                        s.reset_at_ms.map(|v| v as i64),
+                        s.exhaustions as i64,
+                        ts,
+                    ],
+                )
+                .map_err(db_err)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Load the persisted versioned [`AuthPoolCooldownSnapshot`], if present.
+    pub fn load_auth_pool_cooldown_snapshot(&self) -> Result<Option<AuthPoolCooldownSnapshot>> {
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM runtime_snapshots WHERE snapshot_key = 'auth_pool_cooldowns'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        match raw {
+            Some(json) => {
+                let snap = serde_json::from_str::<AuthPoolCooldownSnapshot>(&json).map_err(|e| {
+                    SwarmError::InvalidRequest(format!("auth cooldown snapshot deserialize error: {e}"))
+                })?;
+                Ok(Some(snap))
+            }
+            None => Ok(None),
+        }
     }
 
     // ----------------------------------------- Durable Federation Tables

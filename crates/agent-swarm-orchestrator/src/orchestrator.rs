@@ -38,13 +38,16 @@ use agent_swarm_core::{
     WorkspaceIsolation, canonical_tool_input_digest, collect_env_secrets, now_ms, validate_and_merge_mcp_servers,
     validate_identifier, validate_tenant_id,
 };
+use agent_swarm_harnesses::observability::SessionAttentionState as HarnessAttentionState;
 use agent_swarm_harnesses::redact::{scrub_capsule, scrub_error};
 use agent_swarm_harnesses::{
-    AgentHarnessDriver, AllowReadOnlyAndMcpPolicy, HarnessRegistry, SessionContext, SessionSupervisor, TurnOutcome,
+    AgentHarnessDriver, AllowReadOnlyAndMcpPolicy, HarnessRegistry, HibernationCandidate, HibernationDecision,
+    HibernationPolicy, SessionContext, SessionSupervisor, TurnOutcome, evaluate_hibernation,
 };
 use agent_swarm_quota::{
-    AuthPool, BudgetScope, KvPrefixRouter, MetricsRegistry, PoolStrategy, QuotaFrame, Reservation, ScopeSnapshot,
-    SlotLease, SlotStatus, UsageLedger, render_prometheus,
+    AuthPool, AuthPoolCooldownSnapshot, BudgetScope, KvPrefixRouter, LedgerPersistenceSnapshot, MetricsRegistry,
+    PoolStrategy, Reservation, ScopeSnapshot, SlotCooldownRecord, SlotLease, SlotStatus, UsageLedger,
+    render_prometheus,
 };
 use agent_swarm_sandbox::{
     EgressPolicy, LeakRedactor, MIN_SECRET_LEN, SandboxProcessWrapper, SandboxProvider, SentinelConfig, SentinelHandle,
@@ -111,6 +114,18 @@ pub(crate) struct SessionEntry {
     pub(crate) awaiting_question_answer: bool,
     pub(crate) active_task_id: Option<TaskId>,
     pub(crate) _mcp_route_guard: Option<McpRouteGuard>,
+}
+
+struct HibernationProbe {
+    session_id: SessionId,
+    harness: HarnessKind,
+    busy: bool,
+    last_used_ms: u64,
+    awaiting_permission: bool,
+    awaiting_question_answer: bool,
+    has_active_task: bool,
+    active_viewers: usize,
+    native_handle: Option<String>,
 }
 
 #[derive(Clone)]
@@ -230,10 +245,19 @@ impl SwarmOrchestratorBuilder {
                 allowed_hosts: cfg.sentinel.allowed_hosts.clone(),
                 read_only_hosts: cfg.sentinel.read_only_hosts.clone(),
                 allow_private_for_tests: cfg.sentinel.allow_private_for_tests.clone(),
+                custom_root_certs_der: cfg.sentinel.custom_root_certs_der.clone(),
                 ..SentinelConfig::default()
             };
             if let Some(blocked) = &cfg.sentinel.blocked_domains {
                 scfg.blocked_domains = blocked.clone();
+            }
+            if cfg.sentinel.enable_default_provider_routes {
+                scfg = scfg.with_default_provider_routes();
+            }
+            for route in &cfg.sentinel.provider_routes {
+                let norm = route.prefix.trim().trim_end_matches('/');
+                scfg.provider_routes.retain(|r| r.prefix.trim().trim_end_matches('/') != norm);
+                scfg.provider_routes.push(route.clone());
             }
             let allowlisted = scfg.allowed_hosts.as_ref().is_some_and(|h| !h.is_empty());
             for (slot_id, env_key, real_val) in auth_pool.slot_env_entries() {
@@ -300,47 +324,56 @@ impl SwarmOrchestratorBuilder {
         };
         let reconciliation = state_store.reconcile_on_startup(&std::collections::HashSet::new())?;
 
-        // Rehydrate persisted UsageLedger spend/budgets from SQLite WAL.
-        for snap in state_store.load_usage_ledger()? {
-            if snap.spent_micro_usd > 0 || snap.input_tokens > 0 || snap.output_tokens > 0 {
-                let existing_budget =
-                    ledger.snapshot().into_iter().find(|s| s.scope == snap.scope).and_then(|s| s.budget_micro_usd);
-                let effective_budget = existing_budget.or(snap.budget_micro_usd);
-                ledger.clear_budget(&snap.scope);
-                if let Ok(res) = ledger.reserve(&snap.scope, 0) {
-                    ledger.commit(
-                        res,
-                        &agent_swarm_core::Usage {
-                            input_tokens: snap.input_tokens,
-                            output_tokens: snap.output_tokens,
-                            cached_input_tokens: snap.cached_input_tokens,
-                            cost_micro_usd: snap.spent_micro_usd,
-                        },
-                    );
-                }
-                if let Some(b) = effective_budget {
-                    ledger.set_budget(snap.scope, b);
-                }
-            } else if let Some(b) = snap.budget_micro_usd {
-                if ledger.remaining(&snap.scope).is_none() {
-                    ledger.set_budget(snap.scope, b);
-                }
+        // Rehydrate persisted UsageLedger spend/budgets/tasks from SQLite WAL using
+        // versioned `LedgerPersistenceSnapshot` (with fallback to legacy relational rows).
+        // Preserve any operator-configured budgets already applied to `ledger` before restore.
+        let configured_budgets: Vec<(BudgetScope, u64)> =
+            ledger.snapshot().into_iter().filter_map(|s| s.budget_micro_usd.map(|b| (s.scope, b))).collect();
+        let persisted_ledger = match state_store.load_ledger_persistence_snapshot()? {
+            Some(snap) => Some(snap),
+            None => {
+                let legacy = state_store.load_usage_ledger()?;
+                if legacy.is_empty() { None } else { Some(LedgerPersistenceSnapshot { version: 1, scopes: legacy }) }
+            }
+        };
+        if let Some(snap) = persisted_ledger {
+            ledger.restore_persistence_snapshot(&snap);
+            for (scope, budget) in configured_budgets {
+                ledger.set_budget(scope, budget);
             }
         }
-        // Rehydrate active AuthPool cooldowns from SQLite WAL.
+
+        // Rehydrate AuthPool cooldowns, usage %, exhaustions, and lease counts from
+        // SQLite WAL using versioned `AuthPoolCooldownSnapshot` (strictly zero secrets).
         let now_rehydrate = now_ms();
-        for cd in state_store.load_auth_cooldowns()? {
-            if let Some(until) = cd.cooldown_until_ms
-                && until > now_rehydrate
-            {
-                let frame = QuotaFrame {
-                    retry_after_ms: until.saturating_sub(now_rehydrate),
-                    reset_at_ms: cd.reset_at_ms.unwrap_or(until),
-                    clamped: false,
-                    reason: "restored from durable state store".into(),
-                };
-                auth_pool.mark_exhausted(&cd.slot_id, &frame, now_rehydrate);
+        let persisted_auth = match state_store.load_auth_pool_cooldown_snapshot()? {
+            Some(snap) => Some(snap),
+            None => {
+                let legacy = state_store.load_auth_cooldowns()?;
+                if legacy.is_empty() {
+                    None
+                } else {
+                    Some(AuthPoolCooldownSnapshot {
+                        version: 1,
+                        captured_at_ms: now_rehydrate,
+                        slots: legacy
+                            .into_iter()
+                            .map(|cd| SlotCooldownRecord {
+                                slot_id: cd.slot_id,
+                                provider: cd.provider,
+                                used_pct: cd.used_pct,
+                                cooldown_until_ms: cd.cooldown_until_ms,
+                                reset_at_ms: cd.reset_at_ms,
+                                exhaustions: cd.exhaustions,
+                                total_leases: 0,
+                            })
+                            .collect(),
+                    })
+                }
             }
+        };
+        if let Some(snap) = persisted_auth {
+            auth_pool.restore_cooldown_snapshot(&snap, now_rehydrate);
         }
 
         let policy_enforcer =
@@ -535,6 +568,20 @@ impl SwarmOrchestrator {
     /// Embedded Sentinel egress proxy URL when enabled.
     pub fn sentinel_proxy_url(&self) -> Option<&str> {
         self.sentinel_proxy_url.as_deref()
+    }
+
+    /// Loopback reverse-proxy base URL for a configured Sentinel provider route
+    /// prefix (e.g. `"/openai"` -> `"http://127.0.0.1:<port>/openai"`), honoring
+    /// `sentinel.advertise_url` when configured.
+    #[must_use]
+    pub fn sentinel_provider_base_url(&self, prefix: &str) -> Option<String> {
+        let base = self.sentinel_proxy_url.as_deref()?;
+        let trimmed = prefix.trim().trim_end_matches('/');
+        if trimmed.starts_with('/') {
+            Some(format!("{}{}", base.trim_end_matches('/'), trimmed))
+        } else {
+            Some(format!("{}/{}", base.trim_end_matches('/'), trimmed))
+        }
     }
 
     /// Snapshot of embedded Sentinel proxy statistics when enabled.
@@ -3432,10 +3479,99 @@ impl SwarmOrchestrator {
         self.state_store.get_session(session_id.as_str()).ok().flatten().map(|s| s.tenant_id)
     }
 
-    /// Persist current `UsageLedger` totals and `AuthPool` cooldowns to SQLite WAL.
+    /// Persist versioned `UsageLedger` and `AuthPool` cooldown snapshots to SQLite WAL.
     pub fn persist_runtime_snapshots(&self) {
-        let _ = self.state_store.save_usage_ledger(&self.ledger.snapshot());
-        let _ = self.state_store.save_auth_cooldowns(&self.auth_pool.status(now_ms()));
+        let ledger_snap = self.ledger.export_persistence_snapshot();
+        let auth_snap = self.auth_pool.export_cooldown_snapshot(now_ms());
+        let _ = self.state_store.save_ledger_persistence_snapshot(&ledger_snap);
+        let _ = self.state_store.save_auth_pool_cooldown_snapshot(&auth_snap);
+    }
+
+    /// Evaluate conservative idle-hibernation eligibility for a live session at `now`.
+    ///
+    /// Returns `None` when `session_id` is not currently a live session.
+    #[must_use]
+    pub fn evaluate_session_hibernation(&self, session_id: &SessionId, now: u64) -> Option<HibernationDecision> {
+        let snap = {
+            let st = self.state.lock();
+            let e = st.sessions.get(session_id)?;
+            let slot_busy = !e.shared_session && st.pool.get(&e.slot_id).is_some_and(|s| s.state == SlotState::Busy);
+            HibernationProbe {
+                session_id: session_id.clone(),
+                harness: e.harness.clone(),
+                busy: e.busy || slot_busy,
+                last_used_ms: e.last_used_ms,
+                awaiting_permission: e.awaiting_permission,
+                awaiting_question_answer: e.awaiting_question_answer,
+                has_active_task: e.active_task_id.is_some(),
+                active_viewers: e.supervisor.active_subscribers(),
+                native_handle: e.supervisor.try_native_handle(),
+            }
+        };
+        Some(self.evaluate_hibernation_probe(&snap, now))
+    }
+
+    fn evaluate_hibernation_probe(&self, probe: &HibernationProbe, now: u64) -> HibernationDecision {
+        let pending_permissions = self
+            .hitl_broker
+            .list_pending_permissions(Some(probe.session_id.as_str()))
+            .len()
+            .max(usize::from(probe.awaiting_permission));
+        let core_attention = self.hitl_broker.attention_state(&probe.session_id);
+        let attention_state = if probe.busy {
+            HarnessAttentionState::Working
+        } else if pending_permissions > 0 || core_attention == SessionAttentionState::NeedsPermission {
+            HarnessAttentionState::WaitingForApproval
+        } else if probe.awaiting_question_answer || core_attention == SessionAttentionState::WaitingForAnswer {
+            HarnessAttentionState::WaitingForInput
+        } else if matches!(
+            core_attention,
+            SessionAttentionState::Thinking | SessionAttentionState::RunningTool | SessionAttentionState::Stalled
+        ) {
+            HarnessAttentionState::Working
+        } else {
+            HarnessAttentionState::IdleDone
+        };
+
+        let persisted_unsettled = self
+            .state_store
+            .list_dispatches_for_session(probe.session_id.as_str())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| matches!(d.lifecycle_phase, SlotLifecyclePhase::Active | SlotLifecyclePhase::StopUnknown))
+            .count();
+        let unsettled_dispatches = persisted_unsettled.max(usize::from(probe.has_active_task));
+
+        let live_child_workers = self
+            .state_store
+            .list_runs(None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| {
+                r.coordinator_session_id.as_deref() == Some(probe.session_id.as_str())
+                    && !matches!(r.status.as_str(), "completed" | "failed" | "cancelled")
+            })
+            .count();
+
+        let candidate = HibernationCandidate {
+            session_id: probe.session_id.clone(),
+            harness: probe.harness.clone(),
+            attention_state,
+            idle_since_ms: probe.last_used_ms,
+            active_viewers: probe.active_viewers,
+            unsettled_dispatches,
+            live_child_workers,
+            pending_permissions,
+            native_handle: probe.native_handle.clone(),
+            // `discard_session_if_idle` exports and persists a SessionCapsule prior to close.
+            has_capsule: true,
+        };
+        let policy = HibernationPolicy {
+            idle_ttl_ms: self.cfg.session_idle_ttl_ms,
+            require_resume_handle: true,
+            allow_capsule_fallback: true,
+        };
+        evaluate_hibernation(&policy, &candidate, now)
     }
 
     /// Register a per-session built-in loopback MCP bridge endpoint on `McpProxyHub`.
@@ -3542,10 +3678,10 @@ impl SwarmOrchestrator {
     pub async fn run_maintenance(&self) -> Result<MaintenanceReport> {
         let mut report = MaintenanceReport::default();
         let now = now_ms();
-        let (dead, idle): (Vec<SessionId>, Vec<SessionId>) = {
+        let (dead, probes): (Vec<SessionId>, Vec<HibernationProbe>) = {
             let st = self.state.lock();
             let mut dead = Vec::new();
-            let mut idle = Vec::new();
+            let mut probes = Vec::new();
             for (sid, e) in &st.sessions {
                 let busy = e.busy
                     || (!e.shared_session && st.pool.get(&e.slot_id).is_some_and(|s| s.state == SlotState::Busy));
@@ -3554,12 +3690,27 @@ impl SwarmOrchestrator {
                 }
                 if !e.supervisor.is_alive() {
                     dead.push(sid.clone());
-                } else if now.saturating_sub(e.last_used_ms) > self.cfg.session_idle_ttl_ms {
-                    idle.push(sid.clone());
+                } else {
+                    probes.push(HibernationProbe {
+                        session_id: sid.clone(),
+                        harness: e.harness.clone(),
+                        busy: false,
+                        last_used_ms: e.last_used_ms,
+                        awaiting_permission: e.awaiting_permission,
+                        awaiting_question_answer: e.awaiting_question_answer,
+                        has_active_task: e.active_task_id.is_some(),
+                        active_viewers: e.supervisor.active_subscribers(),
+                        native_handle: e.supervisor.try_native_handle(),
+                    });
                 }
             }
-            (dead, idle)
+            (dead, probes)
         };
+        let idle: Vec<SessionId> = probes
+            .into_iter()
+            .filter(|probe| self.evaluate_hibernation_probe(probe, now).is_eligible())
+            .map(|probe| probe.session_id)
+            .collect();
         for sid in &dead {
             if self.discard_session_if_idle(sid).await == DiscardOutcome::Discarded {
                 report.dead_sessions += 1;
