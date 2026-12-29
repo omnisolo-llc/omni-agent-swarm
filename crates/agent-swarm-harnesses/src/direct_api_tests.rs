@@ -603,6 +603,8 @@ fn ssrf_guard_blocks_imds_private_special_use_and_cleartext_remote() {
     // Always blocked regardless of allow_private / allow_loopback.
     for url in [
         "http://169.254.169.254/latest/meta-data",
+        "http://168.63.129.16/machine?comp=goalstate",
+        "https://[::ffff:168.63.129.16]/v1",
         "http://100.100.100.200/latest/meta-data",
         "https://[fd00:ec2::254]/latest/meta-data",
         "https://[::ffff:169.254.169.254]/v1",

@@ -10,6 +10,26 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
+use zeroize::{Zeroize, Zeroizing};
+
+/// Recursively overwrite all string values inside a parsed JSON tree before drop
+/// so raw OAuth tokens do not linger in freed heap buffers.
+pub(crate) fn zeroize_json_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => s.zeroize(),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                zeroize_json_value(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                zeroize_json_value(v);
+            }
+        }
+        _ => {}
+    }
+}
 
 /// Metadata fingerprint of an on-disk OAuth credential file used to detect
 /// changes without re-reading or logging secret contents.
@@ -123,15 +143,20 @@ pub fn inspect_oauth_token_value(value: &serde_json::Value) -> OAuthTokenMetadat
 }
 
 /// Inspect an OAuth JSON blob and return strictly non-secret [`OAuthTokenMetadata`].
+///
+/// Zeroizes all parsed string fields from the temporary JSON DOM before returning.
 pub fn inspect_oauth_token_json(raw_json: &str) -> Result<OAuthTokenMetadata, serde_json::Error> {
-    let v: serde_json::Value = serde_json::from_str(raw_json)?;
-    Ok(inspect_oauth_token_value(&v))
+    let mut v: serde_json::Value = serde_json::from_str(raw_json)?;
+    let meta = inspect_oauth_token_value(&v);
+    zeroize_json_value(&mut v);
+    Ok(meta)
 }
 
 /// Symlink-safe bounded inspection of an on-disk OAuth JSON credential file.
 ///
-/// Refuses symlinks and non-regular files via [`token_file_fingerprint`], reads
-/// at most 1 MiB, and discards all raw token strings.
+/// Refuses symlinks and non-regular files, reads at most 1 MiB into a
+/// [`Zeroizing`] buffer, zeroizes parsed JSON strings before drop, and discards
+/// all raw token strings.
 pub fn inspect_oauth_token_file(path: &Path) -> io::Result<OAuthTokenMetadata> {
     use std::io::Read;
     const MAX_OAUTH_FILE_BYTES: u64 = 1024 * 1024;
@@ -156,7 +181,7 @@ pub fn inspect_oauth_token_file(path: &Path) -> io::Result<OAuthTokenMetadata> {
             format!("token file `{}` exceeds maximum bounded size", path.display()),
         ));
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    let mut bytes = Zeroizing::new(Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0)));
     file.by_ref().take(MAX_OAUTH_FILE_BYTES + 1).read_to_end(&mut bytes)?;
     if (bytes.len() as u64) > MAX_OAUTH_FILE_BYTES {
         return Err(io::Error::new(
@@ -164,8 +189,13 @@ pub fn inspect_oauth_token_file(path: &Path) -> io::Result<OAuthTokenMetadata> {
             format!("token file `{}` exceeds maximum bounded size", path.display()),
         ));
     }
-    let text = std::str::from_utf8(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    inspect_oauth_token_json(text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    let raw_vec = std::mem::take(&mut *bytes);
+    let text = Zeroizing::new(String::from_utf8(raw_vec).map_err(|err| {
+        let mut buf = err.into_bytes();
+        buf.zeroize();
+        io::Error::new(io::ErrorKind::InvalidData, "OAuth credential file is not valid UTF-8")
+    })?);
+    inspect_oauth_token_json(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Cached OAuth token-refresh failure entry.
@@ -266,6 +296,46 @@ impl RefreshBackoffCache {
     /// Remove any cached failure for `profile_key` (e.g. after a successful refresh).
     pub fn clear(&mut self, profile_key: &str) {
         self.entries.remove(profile_key);
+    }
+
+    /// Remove all entries whose `retry_after_ms <= now_ms`.
+    pub fn prune_expired(&mut self, now_ms: u64) {
+        self.entries.retain(|_, entry| now_ms < entry.retry_after_ms);
+    }
+
+    /// Snapshot of currently cached entries (used by cross-app persistence).
+    #[must_use]
+    pub fn entries(&self) -> &HashMap<String, CachedRefreshFailure> {
+        &self.entries
+    }
+
+    /// Merge persisted failure entries (keeping the newer `failed_at_ms` per key
+    /// and enforcing `max_entries` LRU capacity).
+    pub fn merge_entries<I>(&mut self, entries: I, now_ms: u64)
+    where
+        I: IntoIterator<Item = (String, CachedRefreshFailure)>,
+    {
+        self.prune_expired(now_ms);
+        for (key, entry) in entries {
+            if now_ms >= entry.retry_after_ms {
+                continue;
+            }
+            let replace = match self.entries.get(&key) {
+                None => true,
+                Some(existing) => entry.failed_at_ms >= existing.failed_at_ms,
+            };
+            if replace {
+                if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
+                    if let Some(oldest_key) =
+                        self.entries.iter().min_by_key(|(_, e)| e.last_touch_seq).map(|(k, _)| k.clone())
+                    {
+                        self.entries.remove(&oldest_key);
+                    }
+                }
+                self.seq = self.seq.max(entry.last_touch_seq);
+                self.entries.insert(key, entry);
+            }
+        }
     }
 
     /// Number of currently cached failure entries.

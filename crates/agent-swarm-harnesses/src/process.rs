@@ -40,14 +40,9 @@ impl ZombieReaperGuard {
     }
 }
 
-/// Send `signal` to process group `pgid` (best effort; ignores `ESRCH`).
+/// Send `signal` to process group `pgid` (best effort; ignores `ESRCH`, rejects `pgid <= 1`).
 pub fn signal_group(pgid: i32, signal: i32) -> bool {
-    if pgid <= 1 {
-        return false;
-    }
-    // SAFETY: `killpg` has no memory-safety preconditions; `pgid > 1` prevents
-    // signalling init or the caller's own (0) process group.
-    unsafe { libc::killpg(pgid, signal) == 0 }
+    agent_swarm_sandbox::signal_process_group(pgid, signal).is_ok()
 }
 
 /// Piped stdio of a spawned child.
@@ -280,5 +275,12 @@ mod tests {
             !agent_swarm_sandbox::tracked_child_pids().contains(&pid),
             "ManagedChild::terminate must disarm TrackedChildGuard for pid {pid}"
         );
+    }
+
+    #[test]
+    fn signal_group_rejects_init_and_non_positive_pgids() {
+        for bad in [i32::MIN, -1, 0, 1] {
+            assert!(!signal_group(bad, libc::SIGTERM), "pgid={bad} must be rejected");
+        }
     }
 }

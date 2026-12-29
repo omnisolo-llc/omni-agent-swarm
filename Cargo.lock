@@ -22,6 +22,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tower",
 ]
 
 [[package]]
@@ -69,8 +70,8 @@ dependencies = [
  "agent-swarm-sandbox",
  "async-trait",
  "hex",
+ "libc",
  "parking_lot",
- "regex",
  "rusqlite",
  "serde",
  "serde_json",
@@ -130,6 +131,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]

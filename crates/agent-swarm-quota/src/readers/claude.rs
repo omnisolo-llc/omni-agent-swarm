@@ -1,9 +1,13 @@
 //! Symlink-safe local quota & rate-limit reader for Claude Code (`~/.claude`).
 //!
-//! Inspects `.credentials.json` (non-secret metadata only), `settings.json`,
-//! optional sibling `.claude.json` cached utilization, and `projects/**/*.jsonl`
-//! transcript rate-limit/usage lines relative to a caller-supplied `claude_home`
-//! directory.
+//! Inspects `.credentials.json` (non-secret metadata only; raw credential bytes
+//! are read into [`zeroize::Zeroizing`] buffers and wiped before drop),
+//! `settings.json`, optional local `.claude.json` cached utilization inside
+//! `claude_home`, and `projects/**/*.jsonl` transcript rate-limit/usage lines
+//! relative to a caller-supplied `claude_home` directory. Parent-directory
+//! traversal (`../.claude.json`) is intentionally disallowed by default for
+//! containment; callers may opt into an explicit cached JSON path via
+//! [`read_claude_quota_with_cached_json`].
 
 use crate::acp_frames::{
     extract_acp_quota_metadata, format_epoch_secs_iso_utc, format_reset_in, parse_json_timestamp_epoch_secs,
@@ -13,7 +17,8 @@ use crate::oauth_profiles::inspect_oauth_token_value;
 use crate::readers::{
     AgentQuotaDisposition, AgentQuotaGroup, AgentQuotaSnapshot, AgentQuotaWindow, CodingAgentKind, MAX_DIR_DEPTH,
     MAX_LOCAL_QUOTA_FILE_BYTES, MAX_LOG_FILES_PER_AGENT, build_window, collect_recent_files_recursive,
-    read_safe_json_value, read_safe_regular_file_string, summary_models::normalize_quota_window_label,
+    inspect_safe_json_zeroizing, read_safe_json_value, read_safe_regular_file_string,
+    summary_models::normalize_quota_window_label,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -24,22 +29,40 @@ const EXPIRY_SKEW_MS: u64 = 30_000;
 /// Read local Claude Code quota & plan state from `claude_home` (e.g. `~/.claude`)
 /// at `now_epoch_secs`.
 ///
-/// Refuses symlinked credential, config, and transcript files. Returns `None`
-/// when no valid Claude Code artifacts exist under `claude_home`.
+/// Strictly contained inside `claude_home` (does not traverse to parent
+/// directories) and refuses symlinked credential, config, and transcript files.
+/// Returns `None` when no valid Claude Code artifacts exist under `claude_home`.
 #[must_use]
 pub fn read_claude_quota(claude_home: &Path, now_epoch_secs: u64) -> Option<AgentQuotaSnapshot> {
-    let creds = read_safe_json_value(&claude_home.join(".credentials.json"));
-    let settings = read_safe_json_value(&claude_home.join("settings.json"));
-    let sibling_claude_json = read_safe_json_value(&claude_home.join(".claude.json"));
+    read_claude_quota_with_cached_json(claude_home, None, now_epoch_secs)
+}
+
+/// Read local Claude Code quota & plan state from `claude_home` with an optional
+/// caller-supplied `cached_json_path` (e.g. an explicit `~/.claude.json` path)
+/// checked as a fallback if `claude_home/.claude.json` is absent.
+#[must_use]
+pub fn read_claude_quota_with_cached_json(
+    claude_home: &Path,
+    cached_json_path: Option<&Path>,
+    now_epoch_secs: u64,
+) -> Option<AgentQuotaSnapshot> {
+    let cred_meta = inspect_safe_json_zeroizing(&claude_home.join(".credentials.json"), |creds| {
+        (extract_subscription_type(creds), inspect_oauth_token_value(creds))
+    });
+    let has_settings = read_safe_json_value(&claude_home.join("settings.json")).is_some();
+    let local_claude_json = read_safe_json_value(&claude_home.join(".claude.json"))
+        .or_else(|| cached_json_path.and_then(read_safe_json_value));
     let project_files =
         collect_recent_files_recursive(&claude_home.join("projects"), "jsonl", MAX_DIR_DEPTH, MAX_LOG_FILES_PER_AGENT);
 
-    if creds.is_none() && settings.is_none() && sibling_claude_json.is_none() && project_files.is_empty() {
+    if cred_meta.is_none() && !has_settings && local_claude_json.is_none() && project_files.is_empty() {
         return None;
     }
 
-    let sub_type = creds.as_ref().and_then(extract_subscription_type);
-    let auth_meta = creds.as_ref().map(inspect_oauth_token_value);
+    let (sub_type, auth_meta) = match cred_meta {
+        Some((sub, meta)) => (sub, Some(meta)),
+        None => (None, None),
+    };
 
     for (_, path) in project_files.iter().take(5) {
         let Some(text) = read_safe_regular_file_string(path, MAX_LOCAL_QUOTA_FILE_BYTES) else {
@@ -50,7 +73,7 @@ pub fn read_claude_quota(claude_home: &Path, now_epoch_secs: u64) -> Option<Agen
         }
     }
 
-    if let Some(ref cj) = sibling_claude_json {
+    if let Some(ref cj) = local_claude_json {
         if let Some(snapshot) = extract_claude_cached_quota(cj, sub_type.as_deref(), now_epoch_secs) {
             return Some(snapshot);
         }

@@ -1,9 +1,10 @@
 use agent_swarm_core::PayerMode;
 use agent_swarm_quota::{
-    AgentQuotaDisposition, AuthPool, AuthSlot, CodingAgentKind, PoolStrategy, extract_acp_quota_metadata,
-    extract_acp_usage_tokens, extract_claude_cached_quota, group_matches_model, parse_agy_usage_json,
-    parse_claude_transcript_quota, parse_codex_rate_limits_json, parse_iso8601_utc_epoch_secs,
-    parse_quota_reset_duration_secs, parse_summary_and_models_quota, read_claude_quota, read_codex_quota,
+    AgentQuotaDisposition, AuthPool, AuthSlot, CodingAgentKind, PoolStrategy, SharedQuotaCache,
+    extract_acp_quota_metadata, extract_acp_usage_tokens, extract_claude_cached_quota, group_matches_model,
+    parse_agy_usage_json, parse_claude_transcript_quota, parse_codex_rate_limits_json, parse_iso8601_utc_epoch_secs,
+    parse_quota_reset_duration_secs, parse_summary_and_models_quota, read_claude_quota,
+    read_claude_quota_with_cached_json, read_codex_quota,
 };
 use serde_json::json;
 use std::fs;
@@ -157,8 +158,17 @@ fn claude_reader_handles_cached_transcripts_prose_safety_and_symlinks() {
     let snap_without_local = read_claude_quota(&claude_home, NOW).expect("claude snapshot");
     assert_eq!(snap_without_local.disposition, AgentQuotaDisposition::Unavailable);
 
+    // Explicit opt-in cached_json_path reads the caller-supplied .claude.json safely.
+    let explicit_cached = read_claude_quota_with_cached_json(&claude_home, Some(&dir.path().join(".claude.json")), NOW)
+        .expect("claude explicit cached snapshot");
+    assert_eq!(explicit_cached.disposition, AgentQuotaDisposition::Available);
+    assert_eq!(explicit_cached.remaining_quota_pct, Some(68.0));
+
     fs::write(claude_home.join(".claude.json"), &cached_payload).unwrap();
     let snap = read_claude_quota(&claude_home, NOW).expect("claude cached snapshot");
+    let shared_cache = SharedQuotaCache::new(dir.path().join("shared-cache")).unwrap();
+    let cached_snap = shared_cache.read_claude_quota_cached(&claude_home, NOW).expect("shared cached claude snapshot");
+    assert_eq!(cached_snap, snap);
     assert_eq!(snap.agent, CodingAgentKind::Claude);
     assert_eq!(snap.disposition, AgentQuotaDisposition::Available);
     assert_eq!(snap.plan_name.as_deref(), Some("Claude Max"));

@@ -1,16 +1,13 @@
 //! Endpoint resolution, URL validation, IP classification, and DNS-pinning resolver for
 //! [`super::DirectApiDriver`].
 
-use agent_swarm_core::{Result, SwarmError};
-use agent_swarm_sandbox::proxy::forbidden_ip_reason;
+use agent_swarm_core::{Result, SsrfIpPolicy, SwarmError, check_ssrf_ip, is_forbidden_metadata_host};
 use agent_swarm_sandbox::{is_explicit_loopback_host, normalize_host};
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::fmt;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use url::Url;
-
-const AWS_IPV6_IMDS: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
 
 #[derive(Debug)]
 struct EgressBlockedDnsError(String);
@@ -145,98 +142,13 @@ pub(super) fn is_loopback_url(url_str: &str) -> bool {
 }
 
 pub(super) fn is_blocked_metadata_host(norm: &str) -> bool {
-    norm == "metadata"
-        || norm == "metadata.internal"
-        || norm.ends_with(".metadata.internal")
-        || norm == "metadata.google.internal"
-        || norm.ends_with(".metadata.google.internal")
-        || norm == "metadata.goog"
-        || norm.ends_with(".metadata.goog")
-        || norm == "instance-data"
-        || norm.ends_with(".instance-data")
-        || norm == "instance-data.ec2.internal"
-        || (norm.starts_with("metadata.") && (norm.ends_with(".internal") || norm.ends_with(".local")))
+    is_forbidden_metadata_host(norm)
 }
 
-/// Validate a resolved or literal upstream IP address against SSRF rules.
+/// Validate a resolved or literal upstream IP address against the shared SSRF policy.
 pub(super) fn validate_upstream_ip(ip: IpAddr, label: &str, allow_private: bool, allow_loopback: bool) -> Result<()> {
-    let mapped = ip.to_canonical();
-    match mapped {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            if o[0] == 0 || (o[0] == 169 && o[1] == 254) || o == [100, 100, 100, 200] || o[0] >= 224 {
-                return Err(SwarmError::EgressBlocked(format!(
-                    "direct_api endpoint `{label}` blocked (unspecified/multicast/link-local/IMDS/reserved)"
-                )));
-            }
-            if v4.is_loopback() {
-                if allow_loopback || allow_private {
-                    return Ok(());
-                }
-                return Err(SwarmError::EgressBlocked(format!(
-                    "direct_api loopback endpoint `{label}` blocked unless allow_private_endpoints=true"
-                )));
-            }
-            let is_private_or_cgnat = o[0] == 10
-                || (o[0] == 172 && (16..=31).contains(&o[1]))
-                || (o[0] == 192 && o[1] == 168)
-                || (o[0] == 100 && (o[1] & 0xc0) == 64);
-            if is_private_or_cgnat {
-                if allow_private {
-                    return Ok(());
-                }
-                return Err(SwarmError::EgressBlocked(format!(
-                    "direct_api private endpoint `{label}` blocked unless allow_private_endpoints=true"
-                )));
-            }
-            // Documentation (TEST-NET-1/2/3) and 6to4-relay ranges, on top of the shared egress list
-            // (protocol assignments, benchmarking, ...).
-            let is_documentation_or_relay =
-                matches!(o, [192, 0, 2, _] | [192, 88, 99, _] | [198, 51, 100, _] | [203, 0, 113, _]);
-            if is_documentation_or_relay || forbidden_ip_reason(mapped).is_some() {
-                return Err(SwarmError::EgressBlocked(format!(
-                    "direct_api endpoint `{label}` blocked (non-public special-use IPv4 range)"
-                )));
-            }
-            Ok(())
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            if v6 == AWS_IPV6_IMDS {
-                return Err(SwarmError::EgressBlocked(format!("direct_api endpoint `{label}` blocked (IMDS)")));
-            }
-            if v6.is_loopback() {
-                if allow_loopback || allow_private {
-                    return Ok(());
-                }
-                return Err(SwarmError::EgressBlocked(format!(
-                    "direct_api loopback endpoint `{label}` blocked unless allow_private_endpoints=true"
-                )));
-            }
-            if (s[0] & 0xfe00) == 0xfc00 {
-                if allow_private {
-                    return Ok(());
-                }
-                return Err(SwarmError::EgressBlocked(format!(
-                    "direct_api private endpoint `{label}` blocked unless allow_private_endpoints=true"
-                )));
-            }
-            // Only global unicast 2000::/3 is eligible, minus its special-use sub-blocks (Teredo and
-            // 2001:db8::/32 are covered by the shared egress list).
-            let is_non_global = (s[0] & 0xe000) != 0x2000
-                || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0) // Benchmarking 2001:2::/48
-                || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0010) // ORCHID 2001:10::/28
-                || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020) // ORCHIDv2 2001:20::/28
-                || s[0] == 0x2002 // 6to4 2002::/16
-                || (s[0] == 0x3fff && (s[1] & 0xf000) == 0); // Documentation 3fff::/20
-            if is_non_global || forbidden_ip_reason(mapped).is_some() {
-                return Err(SwarmError::EgressBlocked(format!(
-                    "direct_api endpoint `{label}` blocked (non-global or special-use IPv6 range)"
-                )));
-            }
-            Ok(())
-        }
-    }
+    check_ssrf_ip(ip, SsrfIpPolicy::direct_api(allow_private, allow_loopback))
+        .map_err(|reason| SwarmError::EgressBlocked(format!("direct_api endpoint `{label}` blocked ({reason})")))
 }
 
 /// Validate an upstream DirectApi HTTP(S) URL against syntax confusion and SSRF targets.

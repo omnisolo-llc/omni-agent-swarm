@@ -33,6 +33,7 @@ pub mod pool_routing;
 pub mod readers;
 pub mod reset_scheduler;
 pub mod router;
+pub mod shared_cache;
 pub mod time_parse;
 pub mod tokenomics;
 pub mod triage;
@@ -95,13 +96,17 @@ pub use readers::{
     AgentQuotaDisposition, AgentQuotaGroup, AgentQuotaSnapshot, AgentQuotaWindow, CodingAgentKind,
     extract_claude_cached_quota, group_matches_model, normalize_quota_window_label, parse_agy_usage_json,
     parse_claude_transcript_quota, parse_codex_rate_limits_json, parse_summary_and_models_quota,
-    parse_summary_and_models_quota_for_agent, read_claude_quota, read_codex_quota,
+    parse_summary_and_models_quota_for_agent, read_claude_quota, read_claude_quota_with_cached_json, read_codex_quota,
 };
 pub use reset_scheduler::{
     BucketResetState, ExhaustionDisposition, ExhaustionEvent, QuotaResetScheduler, ResetPrewarmConfig,
     ScheduledQuotaAction,
 };
 pub use router::{FallbackChain, KvPrefixRouter};
+pub use shared_cache::{
+    DEFAULT_SNAPSHOT_CACHE_TTL_SECS, SharedQuotaCache, SourceFileFingerprint, claude_source_fingerprints,
+    codex_source_fingerprints, compute_source_fingerprints, default_shared_cache_dir, source_file_fingerprint,
+};
 pub use tokenomics::{
     BillingEntityScope, CostKpiSummary, CostTimeWindow, DEFAULT_OTEL_METRIC_PREFIX, DoctorDiagnosticItem,
     HourlyBurnBar, OtelMetricSample, QuotaDepletionPoint, RankedSessionEfficiency, SessionTokenRecord, SkillAuditEntry,
