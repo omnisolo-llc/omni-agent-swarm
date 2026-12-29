@@ -317,10 +317,13 @@ impl Inner {
     }
 
     fn is_self_authority(&self, host: &str, port: u16) -> bool {
+        let norm = normalize_host(host);
+        if self.self_authorities.iter().any(|(h, p)| *p == port && h == &norm) {
+            return true;
+        }
         if port != self.local_addr.port() {
             return false;
         }
-        let norm = normalize_host(host);
         if let Ok(ip) = norm.parse::<IpAddr>() {
             let local_ip = self.local_addr.ip().to_canonical();
             let req_ip = ip.to_canonical();

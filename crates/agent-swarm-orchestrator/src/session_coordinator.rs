@@ -94,7 +94,8 @@ impl SessionCoordinator {
     ) -> Result<Self> {
         let dir = std::env::temp_dir().join(format!("agent-swarm-cp-{}", Uuid::new_v4().simple()));
         let checkpoints = SessionCheckpointStore::new(&dir)
-            .map_err(|e| SwarmError::Io(std::io::Error::other(format!("checkpoint store init failed: {e}"))))?;
+            .map_err(|e| SwarmError::Io(std::io::Error::other(format!("checkpoint store init failed: {e}"))))?
+            .with_sync_on_write(false);
         Ok(Self { checkpoints, store, worktrees, dispatches: Mutex::new(HashMap::new()), ephemeral_dir: Some(dir) })
     }
 

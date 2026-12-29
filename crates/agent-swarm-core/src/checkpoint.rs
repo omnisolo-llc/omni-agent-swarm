@@ -135,6 +135,7 @@ struct SessionLockGuard {
 pub struct SessionCheckpointStore {
     root: PathBuf,
     lock_timeout: Duration,
+    sync_on_write: bool,
 }
 
 impl SessionCheckpointStore {
@@ -147,7 +148,17 @@ impl SessionCheckpointStore {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
         }
-        Ok(Self { root, lock_timeout: Duration::from_secs(5) })
+        Ok(Self { root, lock_timeout: Duration::from_secs(5), sync_on_write: true })
+    }
+
+    /// Control whether atomic writes call `fsync` (`sync_all`) before renaming.
+    ///
+    /// Defaults to `true` for durable stores; ephemeral temp stores deleted on
+    /// drop may disable `fsync` to avoid host-wide journal stalls.
+    #[must_use]
+    pub const fn with_sync_on_write(mut self, sync_on_write: bool) -> Self {
+        self.sync_on_write = sync_on_write;
+        self
     }
 
     /// Root directory of the store.
@@ -219,7 +230,9 @@ impl SessionCheckpointStore {
                 file.set_permissions(fs::Permissions::from_mode(0o600))?;
             }
             file.write_all(&bytes)?;
-            file.sync_all()?;
+            if self.sync_on_write {
+                file.sync_all()?;
+            }
             drop(file);
             fs::rename(&tmp_path, path)?;
             Ok(())

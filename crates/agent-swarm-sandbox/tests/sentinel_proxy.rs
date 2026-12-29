@@ -739,3 +739,42 @@ async fn provider_reverse_proxy_handles_head_chunked_client_half_close_and_cross
     large_proxy.shutdown().await;
     proxy.shutdown().await;
 }
+
+#[tokio::test]
+async fn provider_reverse_proxy_matches_configured_self_authority_for_advertised_proxy_url() {
+    let (ca_der, leaf_der, key_der) = generate_ephemeral_loopback_tls_cert();
+    let (tls_addr, up) = spawn_tls_echo_upstream(leaf_der, key_der).await;
+
+    // Container/bridge deployment where Sentinel listens on loopback/0.0.0.0
+    // but advertises itself to sandboxes as `http://agent-swarmd:3128`.
+    let cfg = test_cfg()
+        .with_provider_route("/openai", format!("https://{tls_addr}"))
+        .with_self_authority("http://agent-swarmd:3128")
+        .with_custom_root_cert_der(ca_der);
+    let proxy = SentinelProxy::bind(cfg).await.unwrap();
+
+    // Standard HTTP_PROXY clients send absolute-form requests targeting the advertised proxy URL.
+    let abs_req = format!(
+        "GET http://agent-swarmd:3128/openai/v1/models HTTP/1.1\r\nHost: agent-swarmd:3128\r\nAuthorization: Bearer {SURROGATE}\r\n\r\n"
+    );
+    let resp = send_raw(proxy.local_addr, &abs_req).await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "advertised self authority failed: {resp}");
+    assert!(!resp.contains(REAL), "real credential leaked back: {resp}");
+    let heads = up.heads.lock().clone();
+    assert_eq!(heads.len(), 1);
+    assert!(heads[0].starts_with("GET /v1/models HTTP/1.1\r\n"), "{}", heads[0]);
+    assert!(heads[0].contains(&format!("Authorization: Bearer {REAL}\r\n")), "{}", heads[0]);
+
+    // An unrelated authority with a `/openai` path MUST NOT match the provider route (still SSRF-blocked).
+    let other_req = format!(
+        "GET http://other-internal-host:3128/openai/v1/models HTTP/1.1\r\nHost: other-internal-host:3128\r\nAuthorization: Bearer {SURROGATE}\r\n\r\n"
+    );
+    let other_resp = send_raw(proxy.local_addr, &other_req).await;
+    assert!(
+        other_resp.starts_with("HTTP/1.1 403") || other_resp.starts_with("HTTP/1.1 502"),
+        "unrelated authority must not match provider route: {other_resp}"
+    );
+    assert_eq!(up.heads.lock().len(), 1, "unrelated host must not reach upstream");
+
+    proxy.shutdown().await;
+}

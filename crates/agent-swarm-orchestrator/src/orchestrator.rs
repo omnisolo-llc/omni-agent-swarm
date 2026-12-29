@@ -259,6 +259,9 @@ impl SwarmOrchestratorBuilder {
                 scfg.provider_routes.retain(|r| r.prefix.trim().trim_end_matches('/') != norm);
                 scfg.provider_routes.push(route.clone());
             }
+            if let Some(adv) = cfg.sentinel.advertise_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                scfg = scfg.with_self_authority(adv);
+            }
             let allowlisted = scfg.allowed_hosts.as_ref().is_some_and(|h| !h.is_empty());
             for (slot_id, env_key, real_val) in auth_pool.slot_env_entries() {
                 if real_val.len() < MIN_SECRET_LEN || real_val.bytes().any(|b| b.is_ascii_control() || b == b' ') {
@@ -485,6 +488,13 @@ impl SwarmOrchestratorBuilder {
                 if let Some(rec) = rec {
                     rec.emit(kind);
                 }
+            }
+        }));
+        let q_orch_weak = Arc::downgrade(&orch);
+        orch.hitl_broker.set_question_resolved_callback(Arc::new(move |sid, has_more_open| {
+            let Some(o) = q_orch_weak.upgrade() else { return };
+            if let Some(entry) = o.state.lock().sessions.get_mut(sid) {
+                entry.awaiting_question_answer = has_more_open;
             }
         }));
         let dispatcher = Arc::clone(&orch);
@@ -1496,6 +1506,11 @@ impl SwarmOrchestrator {
             Err(err) => {
                 reservation.release_now();
                 let _ = self.hitl_broker.pause_queued_on_failure(session_id);
+                if !self.hitl_broker.has_pending_permissions(session_id)
+                    && !self.hitl_broker.has_open_questions(session_id)
+                {
+                    self.hitl_broker.set_attention_state(session_id, SessionAttentionState::Errored);
+                }
                 if matches!(&err, SwarmError::Timeout(_)) {
                     let _ = self
                         .session_coordinator
@@ -1961,6 +1976,11 @@ impl SwarmOrchestrator {
                     Err(err) => {
                         reservation.release_now();
                         let _ = self.hitl_broker.pause_queued_on_failure(&session_id);
+                        if !self.hitl_broker.has_pending_permissions(&session_id)
+                            && !self.hitl_broker.has_open_questions(&session_id)
+                        {
+                            self.hitl_broker.set_attention_state(&session_id, SessionAttentionState::Errored);
+                        }
                         if matches!(&err, SwarmError::Timeout(_)) {
                             let _ = self.session_coordinator.mark_stop_unknown(
                                 &dispatch_id,
@@ -3522,7 +3542,10 @@ impl SwarmOrchestrator {
             HarnessAttentionState::Working
         } else if pending_permissions > 0 || core_attention == SessionAttentionState::NeedsPermission {
             HarnessAttentionState::WaitingForApproval
-        } else if probe.awaiting_question_answer || core_attention == SessionAttentionState::WaitingForAnswer {
+        } else if probe.awaiting_question_answer
+            || self.hitl_broker.has_open_questions(&probe.session_id)
+            || core_attention == SessionAttentionState::WaitingForAnswer
+        {
             HarnessAttentionState::WaitingForInput
         } else if matches!(
             core_attention,

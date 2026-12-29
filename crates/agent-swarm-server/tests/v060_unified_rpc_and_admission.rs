@@ -649,3 +649,88 @@ async fn daemon_config_wires_elastic_burst_controller_and_records_federated_disp
     local_orch.shutdown(Duration::from_secs(2)).await;
     remote_orch.shutdown(Duration::from_secs(2)).await;
 }
+
+#[tokio::test]
+async fn resolve_permission_rejects_tenant_callers_and_allows_operator_coordinator_deny() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, orch, srv) = spawn_test_server(dir.path()).await;
+    let base = format!("http://{addr}");
+
+    let mk_client = |tok: &str| {
+        AgentSwarmClient::new(
+            SwarmClientConfig::new(base.clone()).with_bearer_token(tok).with_poll_interval(Duration::from_millis(20)),
+        )
+        .unwrap()
+    };
+    let dataplane = mk_client("dataplane-token-0123456789");
+    let tenant_beta = mk_client("tenant-beta-token-01234567890");
+
+    // Register a persisted session owned by tenant `alpha` in SQLite WAL.
+    let alpha_sid = SessionId::new("ses-tenant-alpha-perm-1");
+    let ts = agent_swarm_core::now_ms();
+    orch.state_store()
+        .upsert_session(&agent_swarm_orchestrator::PersistedSessionRow {
+            session_id: alpha_sid.as_str().to_owned(),
+            slot_id: "slot-alpha-1".into(),
+            harness: "custom:echo".into(),
+            tenant_id: Some("alpha".into()),
+            fence: 1,
+            auth_slot: None,
+            payer: Some(agent_swarm_core::PayerMode::ManagedApi),
+            workdir: None,
+            worktree_slot_id: None,
+            lifecycle_phase: agent_swarm_core::SlotLifecyclePhase::Active,
+            last_used_ms: ts,
+            created_at_ms: ts,
+        })
+        .unwrap();
+
+    // Enqueue a pending permission on alpha's session.
+    let (pv, _rx) = orch
+        .hitl_broker()
+        .enqueue_permission(&alpha_sid, None, "shell", &json!({"cmd": "ls"}), Some("ls".into()))
+        .unwrap()
+        .unwrap();
+
+    // Tenant `beta` MUST be rejected before mutating tenant `alpha`'s pending permission request.
+    let cross_tenant_deny = tenant_beta
+        .resolve_permission(&pb::ResolvePermissionRequest {
+            request_id: pv.request_id.clone(),
+            approve: false,
+            actor_kind: "coordinator".into(),
+            ui_nonce: None,
+            coordinator_id: Some("coord-beta".into()),
+            input_digest: None,
+            scope: None,
+            pattern: None,
+            reason: Some("cross-tenant sabotage".into()),
+        })
+        .await;
+    assert!(cross_tenant_deny.is_err(), "tenant beta must be forbidden from denying tenant alpha's permission");
+    assert_eq!(
+        orch.hitl_broker().list_pending_permissions(Some(alpha_sid.as_str())).len(),
+        1,
+        "alpha's pending permission must remain intact after rejected cross-tenant deny"
+    );
+
+    // Operator/DataPlane coordinator CAN deny the pending permission with a non-empty reason.
+    let own_deny = dataplane
+        .resolve_permission(&pb::ResolvePermissionRequest {
+            request_id: pv.request_id.clone(),
+            approve: false,
+            actor_kind: "coordinator".into(),
+            ui_nonce: None,
+            coordinator_id: Some("coord-alpha".into()),
+            input_digest: None,
+            scope: None,
+            pattern: None,
+            reason: Some("redirect to safer command".into()),
+        })
+        .await
+        .expect("operator coordinator may deny pending permission");
+    assert!(!own_deny.approved);
+    assert!(orch.hitl_broker().list_pending_permissions(Some(alpha_sid.as_str())).is_empty());
+
+    srv.abort();
+    orch.shutdown(Duration::from_secs(2)).await;
+}

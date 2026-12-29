@@ -439,6 +439,11 @@ pub struct SentinelConfig {
     /// Per-provider loopback reverse-proxy routes (e.g. `/openai` -> `https://api.openai.com`).
     #[serde(default)]
     pub provider_routes: Vec<ProviderRoute>,
+    /// Additional advertised proxy authorities (`host:port` or `http://host[:port]`,
+    /// e.g. `http://agent-swarmd:3128`) recognized as self when matching absolute-form
+    /// requests against `provider_routes`.
+    #[serde(default)]
+    pub self_authorities: Vec<String>,
     /// Whether `proxy_auth_tokens` are also required on matched `provider_routes`
     /// (default `false`, since SDK base-URL clients present scoped surrogate tokens
     /// in `Authorization` / `x-api-key` rather than `Proxy-Authorization`).
@@ -480,6 +485,7 @@ impl Default for SentinelConfig {
             allowed_connect_ports: default_connect_ports(),
             swap_in_url: false,
             provider_routes: Vec::new(),
+            self_authorities: Vec::new(),
             require_proxy_auth_for_provider_routes: false,
             custom_root_certs_der: Vec::new(),
             allow_private_for_tests: Vec::new(),
@@ -505,6 +511,7 @@ impl fmt::Debug for SentinelConfig {
             .field("allowed_connect_ports", &self.allowed_connect_ports)
             .field("swap_in_url", &self.swap_in_url)
             .field("provider_routes", &self.provider_routes)
+            .field("self_authorities", &self.self_authorities)
             .field("require_proxy_auth_for_provider_routes", &self.require_proxy_auth_for_provider_routes)
             .field("custom_root_certs_der_count", &self.custom_root_certs_der.len())
             .field("allow_private_for_tests", &self.allow_private_for_tests)
@@ -545,6 +552,14 @@ impl SentinelConfig {
         for &(prefix, upstream) in DEFAULT_PROVIDER_ROUTES {
             self.provider_routes.push(ProviderRoute::new(prefix, upstream));
         }
+        self
+    }
+
+    /// Register an advertised proxy authority (`host:port` or `http://host[:port]`)
+    /// so absolute-form requests targeting the advertised proxy URL match `provider_routes`.
+    #[must_use]
+    pub fn with_self_authority(mut self, authority_or_url: impl Into<String>) -> Self {
+        self.self_authorities.push(authority_or_url.into());
         self
     }
 
@@ -596,7 +611,38 @@ impl SentinelConfig {
                 )));
             }
         }
+        for raw in &self.self_authorities {
+            parse_self_authority(raw)?;
+        }
         Ok(())
+    }
+}
+
+fn parse_self_authority(raw: &str) -> Result<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SwarmError::InvalidRequest("self_authority must not be empty".into()));
+    }
+    if trimmed.contains("://") {
+        let parsed = url::Url::parse(trimmed)
+            .map_err(|e| SwarmError::InvalidRequest(format!("invalid self_authority URL `{trimmed}`: {e}")))?;
+        let default_port = match parsed.scheme() {
+            "http" => 80,
+            "https" => 443,
+            other => {
+                return Err(SwarmError::InvalidRequest(format!(
+                    "self_authority URL scheme `{other}` must be http or https"
+                )));
+            }
+        };
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| SwarmError::InvalidRequest(format!("self_authority URL `{trimmed}` missing host")))?;
+        let port = parsed.port_or_known_default().unwrap_or(default_port);
+        Ok((normalize_host(host), port))
+    } else {
+        let (host, port) = http::split_authority(trimmed, None)?;
+        Ok((normalize_host(&host), port))
     }
 }
 
@@ -637,6 +683,7 @@ struct SwapRule {
 #[derive(Debug)]
 struct Inner {
     local_addr: SocketAddr,
+    self_authorities: Vec<(String, u16)>,
     policy: EgressPolicy,
     surrogates: parking_lot::RwLock<Vec<SwapRule>>,
     auth_tokens: parking_lot::RwLock<Vec<String>>,
@@ -761,11 +808,16 @@ impl SentinelProxy {
         }
         // Longest prefix first so more specific routes take precedence.
         provider_routes.sort_by(|a, b| b.prefix.len().cmp(&a.prefix.len()).then(a.prefix.cmp(&b.prefix)));
+        let mut self_authorities = Vec::with_capacity(cfg.self_authorities.len());
+        for raw in &cfg.self_authorities {
+            self_authorities.push(parse_self_authority(raw)?);
+        }
         let tls_client_config = build_tls_client_config(&cfg.custom_root_certs_der)?;
         let reals: Vec<Vec<u8>> = cfg.surrogates.values().map(|r| r.as_bytes().to_vec()).collect();
         let auth_enforced = !cfg.proxy_auth_tokens.is_empty();
         let inner = Arc::new(Inner {
             local_addr,
+            self_authorities,
             policy: cfg.policy(),
             surrogates: parking_lot::RwLock::new(
                 cfg.surrogates

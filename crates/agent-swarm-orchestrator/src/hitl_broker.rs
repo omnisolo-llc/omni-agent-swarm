@@ -61,6 +61,7 @@ pub struct PendingPermissionView {
 
 type EventCallback = Arc<dyn Fn(&SessionId, SwarmEventKind) + Send + Sync>;
 type CoordinatorWakeCallback = Arc<dyn Fn(&str, &str, Value) + Send + Sync>;
+type QuestionResolvedCallback = Arc<dyn Fn(&SessionId, bool) + Send + Sync>;
 
 struct Inner {
     gate: PermissionGate,
@@ -79,6 +80,7 @@ pub struct HitlBroker {
     policy: Arc<PolicyEnforcer>,
     event_cb: Mutex<Option<EventCallback>>,
     wake_cb: Mutex<Option<CoordinatorWakeCallback>>,
+    question_resolved_cb: Mutex<Option<QuestionResolvedCallback>>,
 }
 
 impl std::fmt::Debug for HitlBroker {
@@ -137,6 +139,7 @@ impl HitlBroker {
             policy,
             event_cb: Mutex::new(None),
             wake_cb: Mutex::new(None),
+            question_resolved_cb: Mutex::new(None),
         })
     }
 
@@ -151,6 +154,13 @@ impl HitlBroker {
         *self.wake_cb.lock() = Some(cb);
     }
 
+    /// Register an optional callback invoked whenever a human question/decision
+    /// gate is resolved or cancelled, passing whether open questions remain for
+    /// that session.
+    pub fn set_question_resolved_callback(&self, cb: QuestionResolvedCallback) {
+        *self.question_resolved_cb.lock() = Some(cb);
+    }
+
     fn emit_event(&self, session_id: &SessionId, kind: SwarmEventKind) {
         if let Some(cb) = self.event_cb.lock().as_ref().cloned() {
             cb(session_id, kind);
@@ -160,6 +170,12 @@ impl HitlBroker {
     fn notify_coordinator(&self, run_id: &str, kind: &str, payload: Value) {
         if let Some(cb) = self.wake_cb.lock().as_ref().cloned() {
             cb(run_id, kind, payload);
+        }
+    }
+
+    fn notify_question_resolved(&self, session_id: &SessionId, has_more_open: bool) {
+        if let Some(cb) = self.question_resolved_cb.lock().as_ref().cloned() {
+            cb(session_id, has_more_open);
         }
     }
 
@@ -408,11 +424,23 @@ impl HitlBroker {
         self.store.upsert_decision_gate(&gate)?;
 
         let sid = SessionId::new(gate.session_id.clone());
+        let has_more_open = self.has_open_questions(&sid);
         let waiter = {
             let mut inner = self.inner.lock();
-            inner.attention.insert(sid.clone(), SessionAttentionState::Thinking);
-            inner.question_waiters.remove(gate_id)
+            let waiter = inner.question_waiters.remove(gate_id);
+            if !has_more_open {
+                let next_state = if !inner.gate.list_pending_for_session(sid.as_str()).is_empty() {
+                    SessionAttentionState::NeedsPermission
+                } else if waiter.as_ref().is_some_and(|tx| !tx.is_closed()) {
+                    SessionAttentionState::Thinking
+                } else {
+                    SessionAttentionState::Completed
+                };
+                inner.attention.insert(sid.clone(), next_state);
+            }
+            waiter
         };
+        self.notify_question_resolved(&sid, has_more_open);
         if let Some(tx) = waiter {
             let _ = tx.send(answer);
         }
@@ -565,9 +593,20 @@ impl HitlBroker {
                 &serde_json::to_value(&denial).unwrap_or(Value::Null),
                 now_ms(),
             );
+            self.emit_event(
+                session_id,
+                SwarmEventKind::PermissionDecision {
+                    tool: denial.tool_name.clone(),
+                    decision: format!("cancelled: {}", denial.reason),
+                    tool_call_id: Some(denial.request_id.clone()),
+                },
+            );
             if let Some(tx) = tx {
                 let _ = tx.send(PermissionResolution::Denied { denial });
             }
+        }
+        if cancelled_gates > 0 {
+            self.notify_question_resolved(session_id, self.has_open_questions(session_id));
         }
         count
     }
@@ -587,19 +626,27 @@ impl HitlBroker {
                     if inner.gate.list_pending_for_session(sid.as_str()).is_empty()
                         && inner.attention.get(&sid) == Some(&SessionAttentionState::NeedsPermission)
                     {
-                        inner.attention.insert(sid, SessionAttentionState::RunningTool);
+                        inner.attention.insert(sid.clone(), SessionAttentionState::Thinking);
                     }
-                    Some((denial, tx))
+                    Some((sid, denial, tx))
                 }
                 Err(_) => None,
             }
         };
-        if let Some((denial, tx)) = evicted {
+        if let Some((sid, denial, tx)) = evicted {
             let _ = self.store.resolve_permission_request(
                 &denial.request_id,
                 "cancelled",
                 &serde_json::to_value(&denial).unwrap_or(Value::Null),
                 now_ms(),
+            );
+            self.emit_event(
+                &sid,
+                SwarmEventKind::PermissionDecision {
+                    tool: denial.tool_name.clone(),
+                    decision: format!("cancelled: {}", denial.reason),
+                    tool_call_id: Some(denial.request_id.clone()),
+                },
             );
             if let Some(tx) = tx {
                 let _ = tx.send(PermissionResolution::Denied { denial });
@@ -614,6 +661,22 @@ impl HitlBroker {
     #[must_use]
     pub fn has_pending_permissions(&self, session_id: &SessionId) -> bool {
         !self.inner.lock().gate.list_pending_for_session(session_id.as_str()).is_empty()
+    }
+
+    /// Look up the owning session id for a currently pending permission request.
+    #[must_use]
+    pub fn pending_permission_session_id(&self, request_id: &str) -> Option<String> {
+        self.inner.lock().gate.list_pending().into_iter().find(|r| r.request_id == request_id).map(|r| r.session_id)
+    }
+
+    /// Whether `session_id` currently has any unresolved human questions / decision gates.
+    #[must_use]
+    pub fn has_open_questions(&self, session_id: &SessionId) -> bool {
+        self.store
+            .list_open_decision_gates()
+            .unwrap_or_default()
+            .into_iter()
+            .any(|g| g.session_id == session_id.as_str())
     }
 
     /// List queued steering / follow-up messages for `session_id`.
@@ -692,30 +755,44 @@ fn pick_option(options: &[PermissionOption], kinds: &[&str]) -> Option<String> {
 }
 
 impl HitlPermissionHook {
-    fn prepare_permission_after_fast_path(&self, request: &PermissionRequest) -> PreparedPermission {
-        let command = request
+    fn extract_command(request: &PermissionRequest) -> Option<String> {
+        request
             .raw
             .get("command")
             .and_then(Value::as_str)
             .or_else(|| request.raw.get("rawInput").and_then(|v| v.get("command")).and_then(Value::as_str))
-            .map(str::to_owned);
+            .map(str::to_owned)
+    }
 
-        // Cedar pre-flight check (explicitly forbidden targets fail closed immediately).
+    /// Fail-closed Cedar pre-flight check. Always runs BEFORE any fast-path
+    /// `fallback_hook` so explicit Cedar `forbid` rules can never be bypassed.
+    fn check_cedar_preflight(
+        &self,
+        request: &PermissionRequest,
+        command: Option<&str>,
+    ) -> std::result::Result<(), Option<String>> {
         let is_shell = command.is_some();
         if let Err(err) = self.broker.policy.check_tool_invocation(
             request.session_id.as_str(),
             self.tenant_id.as_deref(),
             None,
             &request.tool,
-            command.as_deref(),
+            command,
             is_shell,
             false,
             false,
         ) {
             tracing::warn!(session = %request.session_id, tool = %request.tool, %err, "Cedar denied tool before HITL");
-            return PreparedPermission::Immediate(pick_option(&request.options, &["reject_once", "reject_always"]));
+            return Err(pick_option(&request.options, &["reject_once", "reject_always"]));
         }
+        Ok(())
+    }
 
+    fn prepare_permission_after_fast_path(
+        &self,
+        request: &PermissionRequest,
+        command: Option<String>,
+    ) -> PreparedPermission {
         match self.broker.enqueue_permission(
             &request.session_id,
             self.task_id.clone(),
@@ -724,7 +801,7 @@ impl HitlPermissionHook {
             command,
         ) {
             Ok(Some((view, rx))) => PreparedPermission::Pending { request_id: view.request_id, rx },
-            Ok(None) => PreparedPermission::Immediate(pick_option(&request.options, &["allow_once", "reject_once"])),
+            Ok(None) => PreparedPermission::Immediate(pick_option(&request.options, &["allow_once", "allow_always"])),
             Err(_) => PreparedPermission::Immediate(pick_option(&request.options, &["reject_once", "reject_always"])),
         }
     }
@@ -746,6 +823,10 @@ impl PermissionHook for HitlPermissionHook {
     }
 
     fn decide(&self, request: &PermissionRequest) -> Option<String> {
+        let command = Self::extract_command(request);
+        if let Err(deny_opt) = self.check_cedar_preflight(request, command.as_deref()) {
+            return deny_opt;
+        }
         // Optional fast-path static policy (e.g. AllowReadOnlyAndMcpPolicy for safe reads).
         if let Some(ref fb) = self.fallback_hook {
             if let Some(opt_id) = fb.decide(request) {
@@ -754,7 +835,7 @@ impl PermissionHook for HitlPermissionHook {
                 }
             }
         }
-        match self.prepare_permission_after_fast_path(request) {
+        match self.prepare_permission_after_fast_path(request, command) {
             PreparedPermission::Immediate(opt) => opt,
             PreparedPermission::Pending { request_id, rx } => {
                 let mut guard = PendingRequestDropGuard::new(Arc::clone(&self.broker), request_id);
@@ -767,6 +848,10 @@ impl PermissionHook for HitlPermissionHook {
 
     fn decide_async<'a>(&'a self, request: &'a PermissionRequest) -> PermissionDecisionFuture<'a> {
         Box::pin(async move {
+            let command = Self::extract_command(request);
+            if let Err(deny_opt) = self.check_cedar_preflight(request, command.as_deref()) {
+                return deny_opt;
+            }
             // Optional fast-path policy (async or sync). Only explicit allow_once bypasses HITL.
             if let Some(ref fb) = self.fallback_hook {
                 let fast_opt = if fb.is_async() { fb.decide_async(request).await } else { fb.decide(request) };
@@ -776,7 +861,7 @@ impl PermissionHook for HitlPermissionHook {
                     }
                 }
             }
-            match self.prepare_permission_after_fast_path(request) {
+            match self.prepare_permission_after_fast_path(request, command) {
                 PreparedPermission::Immediate(opt) => opt,
                 PreparedPermission::Pending { request_id, rx } => {
                     let mut guard = PendingRequestDropGuard::new(Arc::clone(&self.broker), request_id);
@@ -954,5 +1039,104 @@ mod tests {
             store.load_pending_permissions().unwrap().is_empty(),
             "drop guard must resolve pending permission in SQLite WAL"
         );
+    }
+
+    #[tokio::test]
+    async fn hitl_permission_hook_enforces_cedar_before_fallback_preapproved_allow_always_and_concurrent_drop_race() {
+        use agent_swarm_harnesses::driver::AllowReadOnlyAndMcpPolicy;
+
+        // 1. Cedar forbid MUST take precedence over fallback_hook (`AllowReadOnlyAndMcpPolicy`).
+        let custom_cedar = r#"
+            permit(principal, action, resource);
+            forbid(principal, action == Agent::Action::"InvokeTool", resource == Agent::Tool::"read_file");
+        "#;
+        let store = Arc::new(OrchestratorStateStore::open_in_memory().unwrap());
+        let policy = Arc::new(PolicyEnforcer::new(Some(custom_cedar), 4).unwrap());
+        let broker = Arc::new(HitlBroker::new(Arc::clone(&store), policy).unwrap());
+        let fallback: Arc<dyn PermissionHook> = Arc::new(AllowReadOnlyAndMcpPolicy::new(Vec::<String>::new()));
+        let hook = broker.permission_hook(Some(TaskId::new("tsk-cedar")), Some("tenant-a".into()), Some(fallback));
+
+        let sid = SessionId::new("ses-cedar-race");
+        let read_req = PermissionRequest {
+            session_id: sid.clone(),
+            tool: "read_file".into(),
+            options: vec![
+                PermissionOption { option_id: "opt-allow".into(), kind: "allow_once".into(), name: "Allow".into() },
+                PermissionOption { option_id: "opt-deny".into(), kind: "reject_once".into(), name: "Deny".into() },
+            ],
+            raw: json!({"path": "README.md"}),
+        };
+        assert_eq!(
+            hook.decide_async(&read_req).await.as_deref(),
+            Some("opt-deny"),
+            "Cedar forbid must override fallback_hook in decide_async"
+        );
+        assert_eq!(
+            hook.decide(&read_req).as_deref(),
+            Some("opt-deny"),
+            "Cedar forbid must override fallback_hook in sync decide"
+        );
+
+        // 2. Preapproved tool (ForThisSession) offering only `allow_always` + `reject_once` MUST NOT reject.
+        let (pv, _rx) = broker.enqueue_permission(&sid, None, "safe_tool", &json!({"arg": 1}), None).unwrap().unwrap();
+        broker
+            .approve_permission(PermissionApproval {
+                request_id: pv.request_id,
+                actor: ApprovalActor::HumanUi { ui_nonce: pv.ui_nonce },
+                input_digest: pv.input_digest,
+                scope: PermissionScope::ForThisSession,
+            })
+            .unwrap();
+        let preapproved_req = PermissionRequest {
+            session_id: sid.clone(),
+            tool: "safe_tool".into(),
+            options: vec![
+                PermissionOption {
+                    option_id: "opt-allow-always".into(),
+                    kind: "allow_always".into(),
+                    name: "Allow always".into(),
+                },
+                PermissionOption { option_id: "opt-deny".into(), kind: "reject_once".into(), name: "Deny".into() },
+            ],
+            raw: json!({"arg": 2}),
+        };
+        assert_eq!(
+            hook.decide_async(&preapproved_req).await.as_deref(),
+            Some("opt-allow-always"),
+            "preapproved tool must select allow_always rather than reject_once"
+        );
+
+        // 3. Concurrent timeout/drop racing against simultaneous approve_permission leaves zero leaked rows.
+        for i in 0..20 {
+            let race_req = PermissionRequest {
+                session_id: sid.clone(),
+                tool: format!("race_tool_{i}"),
+                options: vec![
+                    PermissionOption { option_id: "opt-allow".into(), kind: "allow_once".into(), name: "Allow".into() },
+                    PermissionOption { option_id: "opt-deny".into(), kind: "reject_once".into(), name: "Deny".into() },
+                ],
+                raw: json!({"iter": i}),
+            };
+            let h = Arc::clone(&hook);
+            let waiter = tokio::spawn(async move {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(2), h.decide_async(&race_req)).await;
+            });
+            let b = Arc::clone(&broker);
+            let sid_c = sid.clone();
+            let approver = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                if let Some(p) = b.list_pending_permissions(Some(sid_c.as_str())).into_iter().next() {
+                    let _ = b.approve_permission(PermissionApproval {
+                        request_id: p.request_id,
+                        actor: ApprovalActor::HumanUi { ui_nonce: p.ui_nonce },
+                        input_digest: p.input_digest,
+                        scope: PermissionScope::Once,
+                    });
+                }
+            });
+            let _ = tokio::join!(waiter, approver);
+        }
+        assert!(broker.list_pending_permissions(Some(sid.as_str())).is_empty());
+        assert!(store.load_pending_permissions().unwrap().is_empty());
     }
 }
