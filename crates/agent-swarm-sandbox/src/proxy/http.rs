@@ -1,12 +1,15 @@
 use super::{
-    HOP_BY_HOP, Inner, MAX_HEAD_BYTES, MAX_HEADERS, domain_matches, host_matches_exact_or_wildcard, normalize_host,
+    CompiledProviderRoute, HOP_BY_HOP, Inner, MAX_HEAD_BYTES, MAX_HEADERS, domain_matches,
+    host_matches_exact_or_wildcard, normalize_host,
 };
 use agent_swarm_core::{Result, SwarmError};
+use rustls_pki_types::ServerName;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 
 const MAX_SWAP_OUTPUT_BYTES: usize = MAX_HEAD_BYTES * 2;
 const SWAPPABLE_AUTH_HEADERS: &[&str] =
@@ -303,6 +306,56 @@ impl Inner {
         Err(SwarmError::Sandbox(format!("upstream connect failed: {}", last.unwrap_or_else(|| "no address".into()))))
     }
 
+    async fn connect_tls(&self, tcp: TcpStream, host: &str) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let server_name = ServerName::try_from(host.to_owned())
+            .map_err(|_| SwarmError::InvalidRequest(format!("invalid TLS SNI server name `{host}`")))?;
+        let connector = TlsConnector::from(Arc::clone(&self.tls_client_config));
+        tokio::time::timeout(self.connect_timeout, connector.connect(server_name, tcp))
+            .await
+            .map_err(|_| SwarmError::Timeout(u64::try_from(self.connect_timeout.as_millis()).unwrap_or(u64::MAX)))?
+            .map_err(|e| SwarmError::Sandbox(format!("upstream TLS handshake for `{host}` failed: {e}")))
+    }
+
+    fn match_provider_route(&self, target: &str) -> Result<Option<(&CompiledProviderRoute, String)>> {
+        if self.provider_routes.is_empty() || !target.starts_with('/') {
+            return Ok(None);
+        }
+        let (raw_path, raw_query) = match target.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (target, None),
+        };
+        let matched = self.provider_routes.iter().find(|r| {
+            raw_path == r.prefix
+                || (raw_path.starts_with(&r.prefix) && raw_path.as_bytes().get(r.prefix.len()) == Some(&b'/'))
+        });
+        let Some(route) = matched else {
+            return Ok(None);
+        };
+        if raw_path.contains('\\') || raw_path.bytes().any(|b| b.is_ascii_control()) {
+            return Err(SwarmError::InvalidRequest("invalid characters in provider route path".into()));
+        }
+        if raw_path.split('/').any(|seg| seg == "..") {
+            return Err(SwarmError::InvalidRequest("path traversal (`..`) is forbidden on provider routes".into()));
+        }
+        let suffix = if route.strip_prefix { &raw_path[route.prefix.len()..] } else { raw_path };
+        if suffix.starts_with("//") {
+            return Err(SwarmError::InvalidRequest("scheme-relative path is forbidden on provider routes".into()));
+        }
+        let mut rewritten = String::with_capacity(route.base_path.len() + suffix.len() + 16);
+        rewritten.push_str(&route.base_path);
+        rewritten.push_str(suffix);
+        if rewritten.is_empty() {
+            rewritten.push('/');
+        } else if !rewritten.starts_with('/') {
+            rewritten.insert(0, '/');
+        }
+        if let Some(q) = raw_query {
+            rewritten.push('?');
+            rewritten.push_str(q);
+        }
+        Ok(Some((route, rewritten)))
+    }
+
     fn swap(&self, value: &[u8], host: &str) -> Result<Vec<u8>> {
         let rules = self.surrogates.read();
         let active: Vec<(&[u8], &[u8])> = rules
@@ -455,7 +508,10 @@ pub(super) async fn handle_conn(inner: &Inner, mut client: TcpStream) -> Result<
             return Err(e);
         }
     };
-    if !inner.check_proxy_auth(&req.headers) {
+    let is_provider_route =
+        !req.method.eq_ignore_ascii_case("CONNECT") && inner.match_provider_route(&req.target).ok().flatten().is_some();
+    let enforce_auth = !is_provider_route || inner.require_proxy_auth_for_provider_routes;
+    if enforce_auth && !inner.check_proxy_auth(&req.headers) {
         inner.counters.blocked.fetch_add(1, Ordering::Relaxed);
         let _ =
             tokio::time::timeout(inner.header_timeout, write_error(&mut client, 407, "proxy authentication required"))
@@ -529,22 +585,27 @@ async fn forward(inner: &Inner, client: TcpStream, req: Request, rest: Vec<u8>) 
     let prepared = async {
         validate_framing_headers(&req.headers)?;
         let absolute_form = !req.target.starts_with('/');
-        let (host, port, path) = if !absolute_form {
-            let mut host_hdrs = req
-                .headers
-                .iter()
-                .filter(|(n, _)| n.eq_ignore_ascii_case("host"))
-                .map(|(_, v)| String::from_utf8_lossy(v).into_owned());
-            let host_hdr = host_hdrs
-                .next()
-                .ok_or_else(|| SwarmError::InvalidRequest("origin-form request without Host header".into()))?;
-            if host_hdrs.next().is_some() {
-                return Err(SwarmError::InvalidRequest("multiple Host headers are not permitted".into()));
+        let (use_tls, host, port, path, rewrite_host) = if !absolute_form {
+            if let Some((route, rewritten_path)) = inner.match_provider_route(&req.target)? {
+                (route.tls, route.host.clone(), route.port, rewritten_path, true)
+            } else {
+                let mut host_hdrs = req
+                    .headers
+                    .iter()
+                    .filter(|(n, _)| n.eq_ignore_ascii_case("host"))
+                    .map(|(_, v)| String::from_utf8_lossy(v).into_owned());
+                let host_hdr = host_hdrs
+                    .next()
+                    .ok_or_else(|| SwarmError::InvalidRequest("origin-form request without Host header".into()))?;
+                if host_hdrs.next().is_some() {
+                    return Err(SwarmError::InvalidRequest("multiple Host headers are not permitted".into()));
+                }
+                let (h, p) = split_authority(host_hdr.trim(), Some(80))?;
+                (false, h, p, req.target.clone(), false)
             }
-            let (h, p) = split_authority(host_hdr.trim(), Some(80))?;
-            (h, p, req.target.clone())
         } else {
-            split_http_url(&req.target)?
+            let (h, p, path) = split_http_url(&req.target)?;
+            (false, h, p, path, true)
         };
         inner.policy.check_method(&host, &req.method).map_err(|e| inner.block(e))?;
         let addrs = inner.resolve_checked(&host, port).await?;
@@ -573,7 +634,7 @@ async fn forward(inner: &Inner, client: TcpStream, req: Request, rest: Vec<u8>) 
                 continue;
             }
             if name.eq_ignore_ascii_case("host") {
-                if absolute_form {
+                if rewrite_host {
                     continue;
                 }
                 has_host = true;
@@ -588,23 +649,39 @@ async fn forward(inner: &Inner, client: TcpStream, req: Request, rest: Vec<u8>) 
             out.extend_from_slice(b"\r\n");
         }
         if !has_host {
+            let default_port = if use_tls { 443 } else { 80 };
             let host_line = if host.contains(':') { format!("[{host}]") } else { host.clone() };
-            let host_line = if port == 80 { host_line } else { format!("{host_line}:{port}") };
+            let host_line = if port == default_port { host_line } else { format!("{host_line}:{port}") };
             out.extend_from_slice(format!("Host: {host_line}\r\n").as_bytes());
         }
         if masking_active {
             out.extend_from_slice(b"Accept-Encoding: identity\r\n");
         }
         out.extend_from_slice(b"Connection: close\r\n\r\n");
-        let upstream = inner.connect(&addrs).await?;
-        Ok::<_, SwarmError>((upstream, out))
+        let tcp = inner.connect(&addrs).await?;
+        Ok::<_, SwarmError>((use_tls, host, tcp, out))
     };
-    let (upstream, out) = match prepared.await {
+    let (use_tls, host, tcp, out) = match prepared.await {
         Ok(v) => v,
         Err(e) => return Err((Some(client), e)),
     };
+    if use_tls {
+        let tls_stream = match inner.connect_tls(tcp, &host).await {
+            Ok(s) => s,
+            Err(e) => return Err((Some(client), e)),
+        };
+        relay_upstream(inner, client, tls_stream, out, rest).await
+    } else {
+        relay_upstream(inner, client, tcp, out, rest).await
+    }
+}
+
+async fn relay_upstream<U>(inner: &Inner, client: TcpStream, upstream: U, out: Vec<u8>, rest: Vec<u8>) -> Outcome
+where
+    U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut cr, mut cw) = client.into_split();
-    let (mut ur, mut uw) = upstream.into_split();
+    let (mut ur, mut uw) = tokio::io::split(upstream);
     match tokio::time::timeout(inner.header_timeout, async {
         uw.write_all(&out).await?;
         uw.write_all(&rest).await?;

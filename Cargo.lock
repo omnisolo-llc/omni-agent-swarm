@@ -59,6 +59,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -118,6 +119,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-swarm-pty"
+version = "0.3.0"
+dependencies = [
+ "libc",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "agent-swarm-quota"
 version = "0.3.0"
 dependencies = [
@@ -174,14 +191,18 @@ dependencies = [
  "omni-policy",
  "parking_lot",
  "regex",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tracing",
  "url",
  "uuid",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

@@ -22,6 +22,7 @@ pub mod acp_frames;
 pub mod auto_retry;
 pub mod budget;
 pub mod congestion;
+pub mod cow;
 pub mod frames;
 pub mod free_tier_quota;
 pub mod ledger;
@@ -58,6 +59,7 @@ pub use congestion::{
     StageSeriesCategory, StageSeriesSpec, build_decomposed_stage_series, compute_four_zone_queue_bars,
     compute_new_roll_odds, compute_percentile, compute_s_plot_exceedance, compute_trimmed_mean, smooth_series,
 };
+pub use cow::{CowCloneOptions, CowCloneOutcome, CowCloneStats, clone_file_cow, clone_tree_cow};
 pub use frames::{
     DEFAULT_BACKOFF_MS, MAX_HORIZON_MS, MIN_BACKOFF_MS, MultiWindowQuotaMetadata, QuotaFrame, QuotaFrameParser,
     QuotaWindowMetadata, acp_frame_indicates_quota_exhausted, extract_multi_window_quota_from_json,
@@ -71,7 +73,9 @@ pub use free_tier_quota::{
     FreeTierQuotaTracker, FreeTierReservation, ModelUnitRates, UTC_DAY_MS, builtin_model_unit_rates, format_utc_date,
     next_utc_midnight_ms, utc_day_index,
 };
-pub use ledger::{BudgetScope, LedgerEntry, RateCard, Reservation, ScopeSnapshot, TokenCounts, UsageLedger};
+pub use ledger::{
+    BudgetScope, LedgerEntry, LedgerPersistenceSnapshot, RateCard, Reservation, ScopeSnapshot, TokenCounts, UsageLedger,
+};
 pub use metrics::{MetricsRegistry, render_prometheus};
 pub use model_tiers::{
     BucketUtilizationReport, ModelCatalog, ModelCostBasis, ModelSpec, ModelTier, PlanQuotaBucket,
@@ -82,7 +86,10 @@ pub use oauth_profiles::{
     CachedRefreshFailure, OAuthTokenMetadata, RefreshBackoffCache, TokenFileFingerprint, inspect_oauth_token_file,
     inspect_oauth_token_json, inspect_oauth_token_value, token_file_fingerprint,
 };
-pub use pool::{AuthPool, AuthSlot, PoolStrategy, SlotLease, SlotStatus, StickyAffinityConfig};
+pub use pool::{
+    AuthPool, AuthPoolCooldownSnapshot, AuthSlot, PoolStrategy, SlotCooldownRecord, SlotLease, SlotStatus,
+    StickyAffinityConfig,
+};
 pub use pool_routing::{
     CapabilityTier, GatewayConfigError, LoopbackStickyGatewayConfig, LoopbackStickyRouter, PoolLoadBalanceStrategy,
     QuickPriorityMode, QuotaPoolCandidate, QuotaWindowKind, ReasoningEffortLevel, SessionTierPolicy,

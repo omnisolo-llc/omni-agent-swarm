@@ -6,6 +6,7 @@ members = [
     "crates/agent-swarm-client",
     "crates/agent-swarm-harnesses",
     "crates/agent-swarm-memory",
+    "crates/agent-swarm-pty",
     "crates/agent-swarm-quota",
     "crates/agent-swarm-room",
     "crates/agent-swarm-sandbox",
@@ -34,6 +35,7 @@ agent-swarm-proto = { path = "crates/agent-swarm-proto", version = "0.3.0" }
 agent-swarm-client = { path = "crates/agent-swarm-client", version = "0.3.0" }
 agent-swarm-harnesses = { path = "crates/agent-swarm-harnesses", version = "0.3.0" }
 agent-swarm-memory = { path = "crates/agent-swarm-memory", version = "0.3.0" }
+agent-swarm-pty = { path = "crates/agent-swarm-pty", version = "0.3.0" }
 agent-swarm-quota = { path = "crates/agent-swarm-quota", version = "0.3.0" }
 agent-swarm-room = { path = "crates/agent-swarm-room", version = "0.3.0" }
 agent-swarm-sandbox = { path = "crates/agent-swarm-sandbox", version = "0.3.0" }

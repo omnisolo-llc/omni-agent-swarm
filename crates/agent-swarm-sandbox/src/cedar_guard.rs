@@ -84,6 +84,43 @@ impl Default for AgentGuardScope {
 }
 
 impl AgentGuardScope {
+    /// Construct a fail-closed scope for `agent_id` inside `(tenant_id, workspace_id)`
+    /// with shell and network access disabled and zero delegation depth by default.
+    #[must_use]
+    pub fn new(agent_id: impl Into<String>, tenant_id: impl Into<String>, workspace_id: impl Into<String>) -> Self {
+        Self {
+            agent_id: agent_id.into(),
+            tenant_id: tenant_id.into(),
+            workspace_id: workspace_id.into(),
+            delegation_depth: 0,
+            max_delegation_depth: 0,
+            shell_enabled: false,
+            network_enabled: false,
+        }
+    }
+
+    /// Set delegation depth and maximum allowed delegation depth.
+    #[must_use]
+    pub fn with_delegation(mut self, depth: i64, max_depth: i64) -> Self {
+        self.delegation_depth = depth;
+        self.max_delegation_depth = max_depth;
+        self
+    }
+
+    /// Enable or disable shell execution for this agent scope.
+    #[must_use]
+    pub fn with_shell_enabled(mut self, enabled: bool) -> Self {
+        self.shell_enabled = enabled;
+        self
+    }
+
+    /// Enable or disable network egress for this agent scope.
+    #[must_use]
+    pub fn with_network_enabled(mut self, enabled: bool) -> Self {
+        self.network_enabled = enabled;
+        self
+    }
+
     fn to_principal(&self) -> Result<AgentPrincipal> {
         AgentPrincipal::new(&self.agent_id, &self.tenant_id, &self.workspace_id)
             .map(|p| {
@@ -107,6 +144,50 @@ impl SandboxCedarGuard {
         let engine = AgentPolicyEngine::new(custom_policies)
             .map_err(|e| SwarmError::InvalidRequest(format!("invalid Cedar agent policy: {e}")))?;
         Ok(Self { engine })
+    }
+
+    /// Construct a guard with the standard baseline permit plus all immutable
+    /// `omni-policy` agent `forbid` rules (tenant/workspace isolation, denied
+    /// paths, delegation caps, approval gates, shell/network toggles).
+    pub fn with_defaults() -> Result<Self> {
+        Self::new(DEFAULT_CUSTOM_PERMIT)
+    }
+
+    /// Construct a strict fail-closed guard with zero custom `permit` statements
+    /// (every action is denied until explicit `permit` policies are loaded via
+    /// [`Self::reload_custom_policies`]).
+    pub fn deny_by_default() -> Result<Self> {
+        Self::new("")
+    }
+
+    /// Load and compile custom Cedar policies from a UTF-8 file on disk on top
+    /// of immutable `omni-policy` agent baseline `forbid`s.
+    pub fn from_policy_file(path: &std::path::Path) -> Result<Self> {
+        let policy_src = std::fs::read_to_string(path).map_err(|e| {
+            SwarmError::InvalidRequest(format!("failed to read Cedar policy file `{}`: {e}", path.display()))
+        })?;
+        Self::new(&policy_src)
+    }
+
+    /// Pre-flight spawn admission helper for `SwarmOrchestrator`: validates that
+    /// `workdir` does not violate denied paths/traversal rules within the target
+    /// `(resource_tenant_id, resource_workspace_id)` and, when `egress_host` is
+    /// provided, verifies egress admission against `allowed_egress_hosts`.
+    pub fn check_spawn_preflight(
+        &self,
+        scope: &AgentGuardScope,
+        resource_tenant_id: &str,
+        resource_workspace_id: &str,
+        workdir: &str,
+        egress_host: Option<&str>,
+        allowed_egress_hosts: &[String],
+    ) -> Result<()> {
+        let denied = default_denied_vec();
+        self.check_file_access(scope, resource_tenant_id, resource_workspace_id, workdir, denied, false, false, false)?;
+        if let Some(host) = egress_host {
+            self.check_egress(scope, resource_tenant_id, resource_workspace_id, host, allowed_egress_hosts, Some(443))?;
+        }
+        Ok(())
     }
 
     /// Hot-reloads custom Cedar policies atomically while retaining immutable baseline `forbid`s.

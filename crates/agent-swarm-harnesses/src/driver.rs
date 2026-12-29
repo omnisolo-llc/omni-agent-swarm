@@ -46,16 +46,122 @@ pub struct PermissionRequest {
     pub options: Vec<PermissionOption>,
 }
 
+/// Boxed future returned by [`PermissionHook::decide_async`].
+pub type PermissionDecisionFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>>;
+
 /// Governance hook answering agent permission requests.
+///
+/// Synchronous policies implement [`Self::decide`]. Asynchronous HITL hooks
+/// (such as [`crate::PermissionGateHook`], which suspends on a
+/// `tokio::sync::oneshot` while waiting for human approval) override
+/// [`Self::is_async`] (returning `true`) and [`Self::decide_async`], or
+/// implement [`AsyncPermissionHook`] and wrap with [`AsyncPermissionHookAdapter`].
 pub trait PermissionHook: Send + Sync + std::fmt::Debug {
-    /// Return the chosen `option_id`, or `None` to cancel the request.
-    fn decide(&self, request: &PermissionRequest) -> Option<String>;
+    /// Return the chosen `option_id`, or `None` to cancel the request (sync path).
+    fn decide(&self, request: &PermissionRequest) -> Option<String> {
+        let _ = request;
+        None
+    }
+
+    /// Returns `true` when [`Self::decide_async`] should be awaited directly on
+    /// the async runtime rather than dispatching [`Self::decide`] onto a
+    /// blocking thread pool.
+    fn is_async(&self) -> bool {
+        false
+    }
+
+    /// Async-capable governance decision. Defaults to resolving [`Self::decide`].
+    fn decide_async<'a>(&'a self, request: &'a PermissionRequest) -> PermissionDecisionFuture<'a> {
+        let decision = self.decide(request);
+        Box::pin(async move { decision })
+    }
 
     /// Optionally derive a session-scoped hook bound to `workdir` and
     /// `allowed_read_roots`. Returns `None` by default to keep the hook as-is.
     fn scope_to_session(&self, _workdir: &Path, _allowed_read_roots: &[PathBuf]) -> Option<Arc<dyn PermissionHook>> {
         None
     }
+}
+
+/// Ergonomic `#[async_trait]` companion for implementing async [`PermissionHook`]s.
+#[async_trait]
+pub trait AsyncPermissionHook: Send + Sync + std::fmt::Debug {
+    /// Asynchronously return the chosen `option_id`, or `None` to cancel.
+    async fn decide(&self, request: &PermissionRequest) -> Option<String>;
+
+    /// Optionally derive a session-scoped hook bound to `workdir` and
+    /// `allowed_read_roots`.
+    fn scope_to_session(&self, _workdir: &Path, _allowed_read_roots: &[PathBuf]) -> Option<Arc<dyn PermissionHook>> {
+        None
+    }
+}
+
+/// Adapter exposing any [`AsyncPermissionHook`] as an async-native [`PermissionHook`].
+#[derive(Debug, Clone)]
+pub struct AsyncPermissionHookAdapter<T> {
+    inner: T,
+}
+
+impl<T: AsyncPermissionHook> AsyncPermissionHookAdapter<T> {
+    /// Wrap an [`AsyncPermissionHook`] for use in [`SessionContext::permission_hook`].
+    pub fn new(inner: T) -> Self {
+        Self { inner }
+    }
+
+    /// Borrow the wrapped async hook.
+    pub fn inner(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<T: AsyncPermissionHook + 'static> PermissionHook for AsyncPermissionHookAdapter<T> {
+    fn is_async(&self) -> bool {
+        true
+    }
+
+    fn decide_async<'a>(&'a self, request: &'a PermissionRequest) -> PermissionDecisionFuture<'a> {
+        self.inner.decide(request)
+    }
+
+    fn scope_to_session(&self, workdir: &Path, allowed_read_roots: &[PathBuf]) -> Option<Arc<dyn PermissionHook>> {
+        self.inner.scope_to_session(workdir, allowed_read_roots)
+    }
+}
+
+/// Closure-backed async [`PermissionHook`] adapter.
+pub struct FnAsyncPermissionHook<F> {
+    func: F,
+}
+
+impl<F> fmt::Debug for FnAsyncPermissionHook<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FnAsyncPermissionHook").finish_non_exhaustive()
+    }
+}
+
+impl<F, Fut> PermissionHook for FnAsyncPermissionHook<F>
+where
+    F: Fn(PermissionRequest) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Option<String>> + Send + 'static,
+{
+    fn is_async(&self) -> bool {
+        true
+    }
+
+    fn decide_async<'a>(&'a self, request: &'a PermissionRequest) -> PermissionDecisionFuture<'a> {
+        let fut = (self.func)(request.clone());
+        Box::pin(fut)
+    }
+}
+
+/// Build an async [`PermissionHook`] directly from an async closure.
+pub fn async_permission_hook<F, Fut>(func: F) -> Arc<dyn PermissionHook>
+where
+    F: Fn(PermissionRequest) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Option<String>> + Send + 'static,
+{
+    Arc::new(FnAsyncPermissionHook { func })
 }
 
 /// Default governance: grant each request exactly once (`allow_once`), never

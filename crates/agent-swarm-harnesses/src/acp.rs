@@ -72,6 +72,10 @@ fn default_cancel_grace_ms() -> u64 {
     2_000
 }
 
+fn default_permission_timeout_ms() -> u64 {
+    30_000
+}
+
 fn default_true() -> bool {
     true
 }
@@ -101,6 +105,9 @@ pub struct AcpV1Config {
     /// Grace period between `session/cancel`, `SIGTERM` and `SIGKILL`.
     #[serde(default = "default_cancel_grace_ms")]
     pub cancel_grace_ms: u64,
+    /// Maximum wait time for a `session/request_permission` hook decision.
+    #[serde(default = "default_permission_timeout_ms")]
+    pub permission_timeout_ms: u64,
     /// Whether this agent is expected to support `session/load` (reported as
     /// the static `native_resume` capability; verified at runtime).
     #[serde(default = "default_true")]
@@ -146,6 +153,7 @@ impl AcpV1Config {
             startup_timeout_ms: default_startup_timeout_ms(),
             turn_timeout_ms: default_turn_timeout_ms(),
             cancel_grace_ms: default_cancel_grace_ms(),
+            permission_timeout_ms: default_permission_timeout_ms(),
             load_session: true,
             additional_dirs: Vec::new(),
             allowed_read_subpaths: Vec::new(),
@@ -182,6 +190,13 @@ impl AcpV1Config {
     #[must_use]
     pub fn with_cancel_grace(mut self, grace: Duration) -> Self {
         self.cancel_grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+        self
+    }
+
+    /// Set the permission hook decision timeout.
+    #[must_use]
+    pub fn with_permission_timeout(mut self, timeout: Duration) -> Self {
+        self.permission_timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX).max(1);
         self
     }
 
@@ -251,7 +266,10 @@ impl AcpV1Driver {
         })?;
         let (child, io) = ManagedChild::spawn(&spec).await.map_err(|e| scrub_error(&redactor, e))?;
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
-        let rpc = Arc::new(RpcPeer::new(io.stdin, events, permission_hook, ctx.session_id.clone(), redactor.clone()));
+        let rpc = Arc::new(
+            RpcPeer::new(io.stdin, events, permission_hook, ctx.session_id.clone(), redactor.clone())
+                .with_permission_timeout(Duration::from_millis(self.cfg.permission_timeout_ms.max(1))),
+        );
         let reader = tokio::spawn(reader_loop(Arc::clone(&rpc), io.stdout));
         let mut session = AcpSession {
             kind: self.kind.clone(),
@@ -414,6 +432,7 @@ struct RpcPeer {
     turn: Mutex<TurnBuffer>,
     events: broadcast::Sender<SwarmEventKind>,
     hook: Arc<dyn PermissionHook>,
+    permission_timeout: Duration,
     logical_id: SessionId,
     acp_session_id: Mutex<Option<String>>,
     redactor: LeakRedactor,
@@ -442,10 +461,16 @@ impl RpcPeer {
             turn: Mutex::new(TurnBuffer::new(&redactor)),
             events,
             hook,
+            permission_timeout: Duration::from_millis(default_permission_timeout_ms()),
             logical_id,
             acp_session_id: Mutex::new(None),
             redactor,
         }
+    }
+
+    fn with_permission_timeout(mut self, timeout: Duration) -> Self {
+        self.permission_timeout = timeout.max(Duration::from_millis(1));
+        self
     }
 
     #[cfg(test)]
@@ -642,14 +667,21 @@ impl RpcPeer {
                         }
                         let _guard = PermGuard(Arc::clone(&peer));
                         let peer_for_hook = Arc::clone(&peer);
-                        let result = tokio::time::timeout(
-                            Duration::from_secs(30),
-                            tokio::task::spawn_blocking(move || peer_for_hook.decide_permission(&params)),
-                        )
-                        .await
-                        .ok()
-                        .and_then(std::result::Result::ok)
-                        .unwrap_or_else(|| json!({ "outcome": { "outcome": "cancelled" } }));
+                        let timeout = peer.permission_timeout;
+                        let result = if peer.hook.is_async() {
+                            tokio::time::timeout(timeout, peer_for_hook.decide_permission_async(&params))
+                                .await
+                                .unwrap_or_else(|_| json!({ "outcome": { "outcome": "cancelled" } }))
+                        } else {
+                            tokio::time::timeout(
+                                timeout,
+                                tokio::task::spawn_blocking(move || peer_for_hook.decide_permission(&params)),
+                            )
+                            .await
+                            .ok()
+                            .and_then(std::result::Result::ok)
+                            .unwrap_or_else(|| json!({ "outcome": { "outcome": "cancelled" } }))
+                        };
                         let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
                         if let Err(err) = peer.write(&reply).await {
                             tracing::debug!(%err, "failed to answer permission request");
@@ -690,8 +722,8 @@ impl RpcPeer {
         }
     }
 
-    fn decide_permission(&self, params: &Value) -> Value {
-        let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+    fn build_permission_request(&self, params: &Value) -> (PermissionRequest, Option<String>, Value) {
+        let tool_call = params.get("toolCall").cloned().unwrap_or(Value::Null);
         let tool_call_id = tool_call
             .get("toolCallId")
             .and_then(Value::as_str)
@@ -722,14 +754,22 @@ impl RpcPeer {
                     .collect()
             })
             .unwrap_or_default();
-        let request = PermissionRequest {
-            session_id: self.logical_id.clone(),
-            tool: tool.clone(),
-            raw: tool_call.clone(),
-            options,
-        };
-        let chosen =
-            self.hook.decide(&request).and_then(|id| request.options.iter().find(|o| o.option_id == id).cloned());
+        (
+            PermissionRequest { session_id: self.logical_id.clone(), tool, raw: tool_call.clone(), options },
+            tool_call_id,
+            tool_call,
+        )
+    }
+
+    fn finish_permission_decision(
+        &self,
+        request: &PermissionRequest,
+        tool_call_id: Option<String>,
+        tool_call: &Value,
+        chosen_id: Option<String>,
+    ) -> Value {
+        let tool = request.tool.clone();
+        let chosen = chosen_id.and_then(|id| request.options.iter().find(|o| o.option_id == id).cloned());
         match chosen {
             Some(option) => {
                 let decision = if option.kind.is_empty() { option.option_id.clone() } else { option.kind.clone() };
@@ -763,6 +803,18 @@ impl RpcPeer {
                 json!({ "outcome": { "outcome": "cancelled" } })
             }
         }
+    }
+
+    fn decide_permission(&self, params: &Value) -> Value {
+        let (request, tool_call_id, tool_call) = self.build_permission_request(params);
+        let chosen = self.hook.decide(&request);
+        self.finish_permission_decision(&request, tool_call_id, &tool_call, chosen)
+    }
+
+    async fn decide_permission_async(&self, params: &Value) -> Value {
+        let (request, tool_call_id, tool_call) = self.build_permission_request(params);
+        let chosen = self.hook.decide_async(&request).await;
+        self.finish_permission_decision(&request, tool_call_id, &tool_call, chosen)
     }
 
     fn apply_update(&self, params: &Value) {

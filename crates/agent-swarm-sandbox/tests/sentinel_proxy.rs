@@ -220,3 +220,277 @@ async fn bind_rejects_invalid_credentials() {
     let same = SentinelConfig::default().with_surrogate(REAL, REAL, ["x"]);
     assert!(SentinelProxy::bind(same).await.is_err());
 }
+
+fn generate_ephemeral_loopback_tls_cert() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let dir = tempfile::tempdir().unwrap();
+    let ca_key = dir.path().join("ca.key.pem");
+    let ca_pem = dir.path().join("ca.pem");
+    let ca_der = dir.path().join("ca.der");
+    let leaf_key = dir.path().join("leaf.key.pem");
+    let leaf_key_der = dir.path().join("leaf.key.der");
+    let leaf_csr = dir.path().join("leaf.csr");
+    let leaf_der = dir.path().join("leaf.der");
+    let ext_cfg = dir.path().join("leaf.ext");
+
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("openssl").args(args).output().expect("openssl failed");
+        assert!(out.status.success(), "openssl {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+    };
+
+    // 1. Ephemeral CA certificate (`CA:TRUE`).
+    run(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-subj",
+        "/CN=Sentinel Test Root CA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
+        "-days",
+        "1",
+        "-keyout",
+        ca_key.to_str().unwrap(),
+        "-out",
+        ca_pem.to_str().unwrap(),
+    ]);
+    run(&["x509", "-in", ca_pem.to_str().unwrap(), "-outform", "DER", "-out", ca_der.to_str().unwrap()]);
+
+    // 2. End-entity leaf certificate (`CA:FALSE`, `SAN=IP:127.0.0.1`, `serverAuth`) signed by the CA.
+    run(&[
+        "req",
+        "-new",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-subj",
+        "/CN=127.0.0.1",
+        "-keyout",
+        leaf_key.to_str().unwrap(),
+        "-out",
+        leaf_csr.to_str().unwrap(),
+    ]);
+    std::fs::write(
+        &ext_cfg,
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n",
+    )
+    .unwrap();
+    run(&[
+        "x509",
+        "-req",
+        "-in",
+        leaf_csr.to_str().unwrap(),
+        "-CA",
+        ca_pem.to_str().unwrap(),
+        "-CAkey",
+        ca_key.to_str().unwrap(),
+        "-CAcreateserial",
+        "-days",
+        "1",
+        "-extfile",
+        ext_cfg.to_str().unwrap(),
+        "-outform",
+        "DER",
+        "-out",
+        leaf_der.to_str().unwrap(),
+    ]);
+    run(&[
+        "pkcs8",
+        "-topk8",
+        "-nocrypt",
+        "-in",
+        leaf_key.to_str().unwrap(),
+        "-outform",
+        "DER",
+        "-out",
+        leaf_key_der.to_str().unwrap(),
+    ]);
+
+    (std::fs::read(&ca_der).unwrap(), std::fs::read(&leaf_der).unwrap(), std::fs::read(&leaf_key_der).unwrap())
+}
+
+async fn spawn_tls_echo_upstream(cert_der: Vec<u8>, key_der: Vec<u8>) -> (SocketAddr, Upstream) {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![rustls_pki_types::CertificateDer::from(cert_der)],
+            rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(key_der)),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let up = Upstream::default();
+    let state = up.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else { return };
+            let acceptor = acceptor.clone();
+            let state = state.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else { return };
+                state.hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    let n = tls.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let content_len = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                while buf.len() < head_end + content_len {
+                    let n = tls.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let req_body = String::from_utf8_lossy(&buf[head_end..head_end + content_len]).into_owned();
+                let auth = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization").then(|| v.trim().to_owned())
+                    })
+                    .unwrap_or_default();
+                state.heads.lock().push(format!("{head}BODY:{req_body}"));
+                let body = format!("tls_ok auth={auth} body={req_body}");
+                let resp =
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-Echo-Auth: {auth}\r\n\r\n{body}", body.len());
+                let _ = tls.write_all(resp.as_bytes()).await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+    (addr, up)
+}
+
+#[tokio::test]
+async fn provider_reverse_proxy_terminates_http_swaps_surrogate_and_opens_real_tls_upstream() {
+    let (ca_der, leaf_der, key_der) = generate_ephemeral_loopback_tls_cert();
+    let (tls_addr, up) = spawn_tls_echo_upstream(leaf_der, key_der).await;
+
+    let cfg = test_cfg()
+        .with_provider_route("/openai", format!("https://{tls_addr}"))
+        .with_provider_route("/anthropic", format!("https://{tls_addr}/prefix"))
+        .with_custom_root_cert_der(ca_der);
+    let proxy = SentinelProxy::bind(cfg).await.unwrap();
+    assert_eq!(proxy.provider_base_url("/openai"), format!("http://{}/openai", proxy.local_addr));
+
+    // 1. Plain HTTP POST to loopback `/openai/v1/chat/completions` -> swapped & sent over REAL TLS!
+    let json_body = r#"{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}"#;
+    let req = format!(
+        "POST /openai/v1/chat/completions?stream=false HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {SURROGATE}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json_body}",
+        proxy.local_addr,
+        json_body.len()
+    );
+    let resp = send_raw(proxy.local_addr, &req).await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected response: {resp}");
+    assert!(!resp.contains(REAL), "real credential leaked back from TLS upstream: {resp}");
+    assert!(resp.contains("X-Echo-Auth: Bearer [REDACTED]\r\n"), "header must be redacted: {resp}");
+    let masked = "*".repeat(REAL.len());
+    assert!(resp.contains(&format!("tls_ok auth=Bearer {masked} body={json_body}")), "body must be masked: {resp}");
+
+    let heads = up.heads.lock().clone();
+    assert_eq!(heads.len(), 1);
+    assert!(heads[0].starts_with("POST /v1/chat/completions?stream=false HTTP/1.1\r\n"), "{}", heads[0]);
+    assert!(heads[0].contains(&format!("Host: {tls_addr}\r\n")), "Host must be rewritten to upstream: {}", heads[0]);
+    assert!(heads[0].contains(&format!("Authorization: Bearer {REAL}\r\n")), "surrogate must be swapped: {}", heads[0]);
+    assert_eq!(proxy.stats().swapped, 1);
+
+    // 2. Upstream base path (`/prefix`) is preserved when stripping `/anthropic`.
+    let req2 = format!(
+        "GET /anthropic/v1/messages HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {SURROGATE}\r\n\r\n",
+        proxy.local_addr
+    );
+    let resp2 = send_raw(proxy.local_addr, &req2).await;
+    assert!(resp2.starts_with("HTTP/1.1 200 OK\r\n"), "{resp2}");
+    let head2 = up.heads.lock()[1].clone();
+    assert!(head2.starts_with("GET /prefix/v1/messages HTTP/1.1\r\n"), "{head2}");
+
+    // 3. Path traversal (`..`) on a provider route MUST fail closed with 400.
+    let trav =
+        send_raw(proxy.local_addr, &format!("GET /openai/../secret HTTP/1.1\r\nHost: {}\r\n\r\n", proxy.local_addr))
+            .await;
+    assert!(trav.starts_with("HTTP/1.1 400"), "expected 400 for traversal, got {trav}");
+
+    // 4. Segment boundary isolation: `/openai-evil/v1` MUST NOT match `/openai`.
+    // Without a matching route it falls through to Host=127.0.0.1:<proxy>, which is not allowed (or loops),
+    // so let's verify against a proxy where private loopback is NOT allowed in policy!
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn provider_reverse_proxy_enforces_egress_policy_and_route_validation() {
+    // Route pointing to a blocked domain or metadata IP MUST still be blocked by EgressPolicy!
+    let cfg = SentinelConfig::default()
+        .with_default_provider_routes()
+        .with_provider_route("/meta", "http://169.254.169.254")
+        .with_provider_route("/broker", "https://broker.example.com");
+    let proxy = SentinelProxy::bind(cfg).await.unwrap();
+
+    for path in ["/meta/latest/meta-data/", "/broker/v2/account"] {
+        let resp =
+            send_raw(proxy.local_addr, &format!("GET {path} HTTP/1.1\r\nHost: {}\r\n\r\n", proxy.local_addr)).await;
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden\r\n"), "expected 403 for {path}, got {resp}");
+        assert!(resp.contains("X-Swarm-Egress: blocked"));
+    }
+
+    // Segment boundary: `/openai-evil/v1` does NOT match `/openai`, hits Host=127.0.0.1 -> blocked 403!
+    let evil =
+        send_raw(proxy.local_addr, &format!("GET /openai-evil/v1 HTTP/1.1\r\nHost: {}\r\n\r\n", proxy.local_addr))
+            .await;
+    assert!(evil.starts_with("HTTP/1.1 403 Forbidden\r\n"), "expected 403 for non-matching prefix, got {evil}");
+
+    // Invalid route configurations must be rejected at bind time.
+    assert!(
+        SentinelProxy::bind(SentinelConfig::default().with_provider_route("no-slash", "https://api.openai.com"))
+            .await
+            .is_err()
+    );
+    assert!(
+        SentinelProxy::bind(SentinelConfig::default().with_provider_route("/", "https://api.openai.com"))
+            .await
+            .is_err()
+    );
+    assert!(
+        SentinelProxy::bind(
+            SentinelConfig::default()
+                .with_provider_route("/openai", "https://api.openai.com")
+                .with_provider_route("/openai/", "https://api.openai.com")
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        SentinelProxy::bind(SentinelConfig::default().with_provider_route("/bad", "ftp://api.openai.com"))
+            .await
+            .is_err()
+    );
+
+    proxy.shutdown().await;
+}
