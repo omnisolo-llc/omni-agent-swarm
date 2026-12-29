@@ -83,6 +83,10 @@ pub struct SourceFileFingerprint {
     pub len: u64,
     /// Modification time in milliseconds since Unix epoch.
     pub modified_ms: u64,
+    /// Sub-second nanosecond component of the modification time so
+    /// sub-millisecond same-length in-place overwrites invalidate immediately.
+    #[serde(default)]
+    pub modified_subsec_nanos: u32,
 }
 
 /// Compute a [`SourceFileFingerprint`] for `path` using `symlink_metadata`,
@@ -101,13 +105,18 @@ pub fn source_file_fingerprint(path: &Path) -> Option<SourceFileFingerprint> {
             return None;
         }
     }
-    let modified_ms = meta
+    let (modified_ms, modified_subsec_nanos) = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
-        .unwrap_or(0);
-    Some(SourceFileFingerprint { path: path.to_string_lossy().into_owned(), len: meta.len(), modified_ms })
+        .map(|d| (d.as_millis().min(u128::from(u64::MAX)) as u64, d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    Some(SourceFileFingerprint {
+        path: path.to_string_lossy().into_owned(),
+        len: meta.len(),
+        modified_ms,
+        modified_subsec_nanos,
+    })
 }
 
 /// Compute a deterministically sorted list of [`SourceFileFingerprint`] entries
@@ -312,28 +321,39 @@ fn atomic_write_0600(dir: &Path, target: &Path, payload: &[u8]) -> io::Result<()
             format!("refusing to overwrite symlink or non-file cache target `{}`", target.display()),
         ));
     }
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let tmp = dir.join(format!(".tmp-{pid}-{seq}.json"));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut created = None;
+    for _ in 0..32 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".tmp-{pid}-{seq}.json"));
+        match opts.open(&candidate) {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let (tmp, mut file) = created
+        .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "exhausted unique cache temp file names"))?;
 
     let write_res = (|| -> io::Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            let mut file = opts.open(&tmp)?;
+            use std::os::unix::fs::PermissionsExt;
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
-            file.write_all(payload)?;
-            file.sync_all()?;
         }
-        #[cfg(not(unix))]
-        {
-            let mut file = opts.open(&tmp)?;
-            file.write_all(payload)?;
-            file.sync_all()?;
-        }
+        file.write_all(payload)?;
+        file.sync_all()?;
+        drop(file);
         fs::rename(&tmp, target)?;
         Ok(())
     })();
@@ -388,6 +408,7 @@ fn earliest_active_reset(snapshot: &AgentQuotaSnapshot) -> Option<u64> {
         .windows
         .iter()
         .chain(snapshot.groups.iter().flat_map(|g| g.windows.iter()))
+        .filter(|w| !w.disabled)
         .filter_map(|w| w.reset_at_epoch_secs)
         .filter(|&ts| ts > 0)
         .min()
@@ -398,6 +419,7 @@ fn snapshot_has_expired_window(snapshot: &AgentQuotaSnapshot, now_epoch_secs: u6
         .windows
         .iter()
         .chain(snapshot.groups.iter().flat_map(|g| g.windows.iter()))
+        .filter(|w| !w.disabled)
         .filter_map(|w| w.reset_at_epoch_secs)
         .any(|ts| ts > 0 && ts <= now_epoch_secs)
 }
@@ -882,5 +904,104 @@ mod tests {
             assert!(cache.load_snapshot("sym-key", &[], NOW).is_none());
             assert!(cache.store_snapshot("sym-key", Vec::new(), None, NOW, 60).is_err());
         }
+    }
+
+    #[test]
+    fn sub_millisecond_mtime_change_invalidates_snapshot_and_concurrent_flock_preserves_all_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = SharedQuotaCache::new(dir.path().join("concurrent-cache")).unwrap();
+
+        // Sub-millisecond nanosecond fingerprint change with identical len & modified_ms must miss cache.
+        let fp_a = SourceFileFingerprint {
+            path: "rollout.jsonl".into(),
+            len: 512,
+            modified_ms: 1_760_680_000_123,
+            modified_subsec_nanos: 123_000_100,
+        };
+        let fp_b = SourceFileFingerprint {
+            path: "rollout.jsonl".into(),
+            len: 512,
+            modified_ms: 1_760_680_000_123,
+            modified_subsec_nanos: 123_000_900,
+        };
+        cache.store_snapshot("subms-key", vec![fp_a.clone()], None, NOW, 120).unwrap();
+        assert!(cache.load_snapshot("subms-key", &[fp_a], NOW).is_some());
+        assert!(
+            cache.load_snapshot("subms-key", &[fp_b], NOW).is_none(),
+            "sub-millisecond mtime change with identical length must invalidate cached snapshot"
+        );
+
+        // Concurrent flock writers across 4 independent threads must preserve all 32 entries without lost updates.
+        let root = cache.root().to_path_buf();
+        let fp = TokenFileFingerprint { len: 99, modified_ms: 5_000 };
+        std::thread::scope(|s| {
+            for t in 0..4usize {
+                let root_cloned = root.clone();
+                s.spawn(move || {
+                    let local_cache = SharedQuotaCache::new(&root_cloned).unwrap();
+                    for i in 0..8usize {
+                        let key = format!("worker-{t}:acct-{i}");
+                        local_cache
+                            .record_refresh_failure("race-ns", &key, fp, "rate_limited", 200_000, Some(60_000))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+
+        for t in 0..4usize {
+            for i in 0..8usize {
+                let key = format!("worker-{t}:acct-{i}");
+                assert!(
+                    cache.active_refresh_failure("race-ns", &key, fp, 210_000).is_some(),
+                    "concurrent flock write lost entry `{key}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_past_window_does_not_invalidate_cached_snapshot() {
+        use crate::readers::AgentQuotaWindow;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = SharedQuotaCache::new(dir.path().join("disabled-window-cache")).unwrap();
+        let snap = AgentQuotaSnapshot {
+            agent: CodingAgentKind::Claude,
+            plan_name: Some("Claude Max".into()),
+            disposition: AgentQuotaDisposition::Available,
+            remaining_quota_pct: Some(80.0),
+            primary_reset_at_iso: None,
+            primary_reset_in: None,
+            groups: Vec::new(),
+            windows: vec![
+                AgentQuotaWindow {
+                    label: "disabled-past".into(),
+                    remaining_pct: Some(0.0),
+                    used_pct: Some(100.0),
+                    reset_at_epoch_secs: Some(NOW - 3_600),
+                    reset_at_iso: None,
+                    window_minutes: Some(300),
+                    disabled: true,
+                },
+                AgentQuotaWindow {
+                    label: "5h".into(),
+                    remaining_pct: Some(80.0),
+                    used_pct: Some(20.0),
+                    reset_at_epoch_secs: Some(NOW + 3_600),
+                    reset_at_iso: None,
+                    window_minutes: Some(300),
+                    disabled: false,
+                },
+            ],
+            detail: None,
+        };
+        cache.store_snapshot("disabled-win", Vec::new(), Some(snap), NOW, 300).unwrap();
+        let hit = cache
+            .load_snapshot("disabled-win", &[], NOW + 60)
+            .expect("snapshot with disabled past window must still hit cache")
+            .expect("some snapshot");
+        assert_eq!(hit.remaining_quota_pct, Some(80.0));
+        assert_eq!(hit.primary_reset_in.as_deref(), Some("Refreshes in 59m"));
     }
 }
