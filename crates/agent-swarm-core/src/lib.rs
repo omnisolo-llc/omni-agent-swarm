@@ -30,6 +30,7 @@ pub mod policy;
 pub mod process;
 pub mod redact;
 pub mod sandbox;
+pub mod ssrf;
 pub mod task;
 pub mod time;
 pub mod trajectory;
@@ -85,6 +86,11 @@ pub use redact::{
 pub use sandbox::{
     IsolationMode, NetworkMode, ReadOnlyMount, ResourceLimits, SandboxHandle, SandboxSpec, SandboxTier,
     WorkspaceIsolation,
+};
+pub use ssrf::{
+    AWS_IPV6_IMDS, AZURE_WIRESERVER_IPV4, CLOUD_META_CGNAT_IPV4, SsrfIpPolicy, always_forbidden_v4_reason,
+    always_forbidden_v6_reason, check_ssrf_ip, forbidden_public_ip_reason, is_cgnat_v4, is_forbidden_metadata_host,
+    is_rfc1918_v4, is_ula_v6, normalize_ssrf_host,
 };
 pub use task::{ExecutionProvenance, MAX_FALLBACK_HARNESSES, PayerMode, TaskRequest, TaskResult, TaskStatus, Usage};
 pub use time::now_ms;

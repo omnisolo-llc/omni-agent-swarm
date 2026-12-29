@@ -316,3 +316,43 @@ async fn consolidator_works_deterministically_and_with_hash_embedder() {
     assert_eq!(hits.len(), 1);
     assert!(hits[0].cosine_score.unwrap() > 0.5);
 }
+
+#[cfg(unix)]
+#[test]
+fn sqlite_open_creates_0600_files_tightens_existing_and_rejects_symlinks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("nested").join("mem.db");
+    let _store = MemoryStore::open(&db_path).unwrap();
+    assert_eq!(std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::metadata(db_path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = format!("{}{suffix}", db_path.display());
+        if let Ok(meta) = std::fs::symlink_metadata(&sidecar) {
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600, "sidecar {sidecar} must be 0600");
+        }
+    }
+
+    // Existing overly permissive DB file must be tightened to 0600.
+    let kb_path = dir.path().join("kb.db");
+    std::fs::write(&kb_path, b"").unwrap();
+    std::fs::set_permissions(&kb_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let _kb = KnowledgeBase::open(&kb_path).unwrap();
+    assert_eq!(std::fs::metadata(&kb_path).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // Symlinked DB path must fail closed via O_NOFOLLOW.
+    let target = dir.path().join("real.db");
+    std::fs::write(&target, b"").unwrap();
+    let link_db = dir.path().join("link.db");
+    std::os::unix::fs::symlink(&target, &link_db).unwrap();
+    assert!(MemoryStore::open(&link_db).is_err(), "symlinked DB path must be rejected");
+    assert!(KnowledgeBase::open(&link_db).is_err(), "symlinked KB path must be rejected");
+
+    // Symlinked -wal sidecar must fail closed instead of ignoring permission errors.
+    let bad_wal_db = dir.path().join("bad_wal.db");
+    let decoy = dir.path().join("decoy.txt");
+    std::fs::write(&decoy, b"decoy").unwrap();
+    std::os::unix::fs::symlink(&decoy, dir.path().join("bad_wal.db-wal")).unwrap();
+    assert!(MemoryStore::open(&bad_wal_db).is_err(), "symlinked -wal sidecar must fail closed");
+}

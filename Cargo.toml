@@ -82,6 +82,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = "1"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

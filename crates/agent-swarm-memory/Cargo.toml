@@ -17,13 +17,15 @@ agent-swarm-sandbox.workspace = true
 async-trait.workspace = true
 hex.workspace = true
 parking_lot.workspace = true
-regex.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

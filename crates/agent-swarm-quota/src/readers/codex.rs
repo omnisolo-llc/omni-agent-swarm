@@ -9,7 +9,7 @@ use crate::oauth_profiles::inspect_oauth_token_value;
 use crate::readers::{
     AgentQuotaDisposition, AgentQuotaGroup, AgentQuotaSnapshot, CodingAgentKind, MAX_DIR_DEPTH,
     MAX_LOCAL_QUOTA_FILE_BYTES, MAX_LOG_FILES_PER_AGENT, build_window, collect_recent_files_recursive,
-    read_safe_json_value, read_safe_regular_file_string, summary_models::normalize_quota_window_label,
+    inspect_safe_json_zeroizing, read_safe_regular_file_string, summary_models::normalize_quota_window_label,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -24,18 +24,22 @@ const EXPIRY_SKEW_MS: u64 = 30_000;
 #[must_use]
 pub fn read_codex_quota(codex_home: &Path, now_epoch_secs: u64) -> Option<AgentQuotaSnapshot> {
     let config_text = read_safe_regular_file_string(&codex_home.join("config.toml"), MAX_LOCAL_QUOTA_FILE_BYTES);
-    let auth_val = read_safe_json_value(&codex_home.join("auth.json"));
+    let auth_extracted = inspect_safe_json_zeroizing(&codex_home.join("auth.json"), |auth_val| {
+        (inspect_oauth_token_value(auth_val), extract_codex_plan_hint(auth_val))
+    });
     let session_files =
         collect_recent_files_recursive(&codex_home.join("sessions"), "jsonl", MAX_DIR_DEPTH, MAX_LOG_FILES_PER_AGENT);
 
-    if config_text.is_none() && auth_val.is_none() && session_files.is_empty() {
+    if config_text.is_none() && auth_extracted.is_none() && session_files.is_empty() {
         return None;
     }
 
     let model = config_text.as_deref().and_then(extract_toml_top_level_model).unwrap_or_else(|| "codex".to_owned());
 
-    let auth_meta = auth_val.as_ref().map(inspect_oauth_token_value);
-    let auth_plan_type = auth_val.as_ref().and_then(extract_codex_plan_hint);
+    let (auth_meta, auth_plan_type) = match auth_extracted {
+        Some((meta, plan)) => (Some(meta), plan),
+        None => (None, None),
+    };
 
     for (_, path) in session_files.iter().take(5) {
         let Some(text) = read_safe_regular_file_string(path, MAX_LOCAL_QUOTA_FILE_BYTES) else {

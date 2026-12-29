@@ -1,36 +1,25 @@
 //! Fail-closed secret scanner preventing credentials from being persisted in
 //! memory proposals, durable memory records, or knowledge documents.
+//!
+//! Backed directly by `agent-swarm-sandbox`'s single-pass [`LeakRedactor`]
+//! `RegexSet` prefilter plus the non-overlapping `credential_assignment` rule so
+//! overlapping token/PEM/OAuth regexes are never compiled or executed twice.
 
 use agent_swarm_core::{Result, SwarmError};
 use agent_swarm_sandbox::LeakRedactor;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
-/// Named credential detection rule (pattern + stable label).
-struct GuardRule {
-    name: &'static str,
-    regex: Regex,
-}
+/// Non-overlapping credential-assignment pattern added on top of
+/// `agent-swarm-sandbox`'s default credential/PEM/OAuth patterns.
+const CREDENTIAL_ASSIGNMENT_PATTERN: &str = r#"(?i)\b(?:password|passwd|secret|client_secret|api_key|apikey|access_token|refresh_token|oauth_token|private_key)\s*[:=]\s*['"]?[^\s'"`,;]{6,}"#;
 
-static NAMED_RULES: LazyLock<Vec<GuardRule>> = LazyLock::new(|| {
-    let specs: &[(&str, &str)] = &[
-        ("api_key", r"\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_\-]{16,}"),
-        ("github_token", r"\b(?:gh[pousr]_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{22,})"),
-        ("aws_access_key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-        ("slack_token", r"\bxox[abprs]-[A-Za-z0-9\-]{10,}"),
-        ("jwt_token", r"\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]*"),
-        ("oauth_bearer_token", r"(?i)\b(?:bearer|oauth)\s+[A-Za-z0-9._~+/=\-]{8,}"),
-        ("pem_private_key", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
-        (
-            "credential_assignment",
-            r#"(?i)\b(?:password|passwd|secret|client_secret|api_key|apikey|access_token|refresh_token|oauth_token|private_key)\s*[:=]\s*['"]?[^\s'"`,;]{6,}"#,
-        ),
-    ];
-    specs
-        .iter()
-        .map(|(name, pat)| GuardRule { name, regex: Regex::new(pat).expect("secret guard regex compiles") })
-        .collect()
+static DEFAULT_GUARD_REDACTOR: LazyLock<LeakRedactor> = LazyLock::new(|| {
+    LeakRedactor::with_named_extra_patterns(
+        std::iter::empty::<&str>(),
+        &[("credential_assignment", CREDENTIAL_ASSIGNMENT_PATTERN)],
+    )
+    .expect("secret guard redactor compiles")
 });
 
 /// A single secret detection finding (never includes the secret text itself).
@@ -69,8 +58,8 @@ impl SecretScanReport {
     }
 }
 
-/// Fail-closed secret scanner combining `agent-swarm-sandbox`'s [`LeakRedactor`]
-/// with assignment and token pattern guards.
+/// Fail-closed secret scanner built directly on `agent-swarm-sandbox`'s
+/// [`LeakRedactor`] with single-pass `RegexSet` prefiltering.
 #[derive(Debug, Clone)]
 pub struct SecretGuard {
     redactor: LeakRedactor,
@@ -87,7 +76,7 @@ impl SecretGuard {
     /// credential-assignment patterns.
     #[must_use]
     pub fn new() -> Self {
-        Self { redactor: LeakRedactor::default() }
+        Self { redactor: DEFAULT_GUARD_REDACTOR.clone() }
     }
 
     /// Construct a guard that also detects exact caller-supplied secret values
@@ -98,21 +87,18 @@ impl SecretGuard {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        Self { redactor: LeakRedactor::new_with_encoded_variants(secrets) }
+        Self { redactor: DEFAULT_GUARD_REDACTOR.with_secrets(secrets).with_encoded_variants() }
     }
 
-    /// Scan a single text field without mutating it.
+    /// Scan a single text field in a single `RegexSet` pass without mutating it.
     #[must_use]
     pub fn scan(&self, text: &str) -> SecretScanReport {
-        let mut findings = Vec::new();
-        for rule in NAMED_RULES.iter() {
-            for m in rule.regex.find_iter(text) {
-                findings.push(SecretFinding { rule: rule.name.to_owned(), match_len: m.len() });
-            }
-        }
-        if self.redactor.contains_leak(text) {
-            findings.push(SecretFinding { rule: "sandbox_redactor_match".to_owned(), match_len: 0 });
-        }
+        let findings = self
+            .redactor
+            .find_named_matches(text)
+            .into_iter()
+            .map(|(rule, range)| SecretFinding { rule: rule.to_owned(), match_len: range.len() })
+            .collect();
         SecretScanReport { findings }
     }
 
@@ -143,15 +129,10 @@ impl SecretGuard {
         Err(SwarmError::InvalidRequest(format!("memory persistence blocked by secret guard (matched rules: {rules})")))
     }
 
-    /// Redact detected secrets using the underlying [`LeakRedactor`] plus
-    /// all named credential, OAuth, and assignment-value rules.
+    /// Redact detected secrets in a single pass via the underlying [`LeakRedactor`].
     #[must_use]
     pub fn redact(&self, text: &str) -> String {
-        let mut out = self.redactor.redact(text);
-        for rule in NAMED_RULES.iter() {
-            out = rule.regex.replace_all(&out, "[REDACTED]").into_owned();
-        }
-        out
+        self.redactor.redact(text)
     }
 }
 
@@ -169,11 +150,13 @@ mod tests {
             ("github_token", "fine github_pat_0123456789abcdefghij_012345"),
             ("aws_access_key", "aws AKIA0123456789ABCDEF"),
             ("oauth_bearer_token", "Authorization: Bearer canary-oauth-token-012345"),
+            ("oauth_bearer_token", "Authorization: OAuth canary-oauth-token-012345"),
             ("pem_private_key", "-----BEGIN RSA PRIVATE KEY-----\nMIIE_canary\n-----END RSA PRIVATE KEY-----"),
             ("pem_private_key", "unterminated -----BEGIN PRIVATE KEY-----\nMIIE_canary"),
             ("credential_assignment", "db_config password=canary-pass-012345"),
             ("credential_assignment", "service secret=\"canary-secret-012345\""),
             ("credential_assignment", "api_key: canary-key-012345"),
+            ("url_credentials", "https://user:canarypass123@example.com/hook"),
         ];
         for (expected_rule, payload) in samples {
             let report = guard.scan(payload);
@@ -185,14 +168,20 @@ mod tests {
             let err = guard.reject_if_secret(payload).unwrap_err();
             assert!(matches!(err, SwarmError::InvalidRequest(_)));
             assert!(!err.to_string().contains("canary"), "error message must never leak secret text: {err}");
+            let redacted = guard.redact(payload);
+            assert!(!redacted.contains("canary"), "redacted text must not retain secret: {redacted}");
         }
     }
 
     #[test]
-    fn allows_clean_technical_memory_and_catches_exact_secrets() {
+    fn allows_clean_technical_memory_and_catches_exact_secrets_and_assignments() {
         let guard = SecretGuard::with_exact_secrets(["exact-canary-value-987654"]);
         assert!(guard.reject_if_secret("SQLite WAL mode improves concurrent read latency for FTS5 queries.").is_ok());
         assert!(guard.reject_if_secret("Prefer deterministic Rust algorithms for scoring.").is_ok());
-        assert!(guard.reject_if_secret("leaked exact-canary-value-987654 here").is_err());
+        let exact_report = guard.scan("leaked exact-canary-value-987654 here");
+        assert!(exact_report.findings.iter().any(|f| f.rule == "exact_secret"));
+        // Exact-secret guard still enforces credential_assignment via single shared pattern set.
+        let assign_report = guard.scan("password=canary-pass-012345");
+        assert!(assign_report.findings.iter().any(|f| f.rule == "credential_assignment"));
     }
 }

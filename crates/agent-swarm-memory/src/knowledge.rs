@@ -105,22 +105,7 @@ impl std::fmt::Debug for KnowledgeBase {
 
 impl KnowledgeBase {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            agent_swarm_sandbox::create_dir_mode_0700(parent)?;
-        }
-        let kb = Self::init(Connection::open(path).map_err(map_sql_err)?, SecretGuard::new())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-            for suffix in ["-wal", "-shm"] {
-                let mut sidecar = path.as_os_str().to_os_string();
-                sidecar.push(suffix);
-                let _ = std::fs::set_permissions(sidecar, std::fs::Permissions::from_mode(0o600));
-            }
-        }
-        Ok(kb)
+        crate::store::open_sqlite_file_0600(path.as_ref(), |conn| Self::init(conn, SecretGuard::new()), map_sql_err)
     }
 
     pub fn open_in_memory() -> Result<Self> {

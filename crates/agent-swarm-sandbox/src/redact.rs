@@ -45,9 +45,23 @@ pub const DEFAULT_PATTERNS: &[&str] = &[
     r"(?:AKIA|ASIA)[0-9A-Z]{16}",
     r"xox[abprs]-[A-Za-z0-9\-]{10,}",
     r"eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]*",
-    r"(?i)\b(?:bearer|basic|token)\s+(?P<s>[A-Za-z0-9._~+/=\-]{8,})",
+    r"(?i)\b(?:bearer|basic|token|oauth)\s+(?P<s>[A-Za-z0-9._~+/=\-]{8,})",
     r"(?i)https?://[^/\s:@]+:(?P<s>[^/\s@]+)@",
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
+];
+
+/// Stable rule names corresponding 1-to-1 with [`DEFAULT_PATTERNS`].
+pub const DEFAULT_PATTERN_NAMES: &[&str] = &[
+    "api_key",
+    "api_key",
+    "github_token",
+    "github_token",
+    "aws_access_key",
+    "slack_token",
+    "jwt_token",
+    "oauth_bearer_token",
+    "url_credentials",
+    "pem_private_key",
 ];
 
 static DEFAULT_REGEXES: LazyLock<Vec<Regex>> =
@@ -59,6 +73,7 @@ static DEFAULT_REDACTOR: LazyLock<LeakRedactor> = LazyLock::new(|| LeakRedactor 
         secret_list: Vec::new(),
         exact: None,
         patterns: DEFAULT_REGEXES.clone(),
+        pattern_names: DEFAULT_PATTERN_NAMES.to_vec(),
         pattern_set: Some(DEFAULT_REGEX_SET.clone()),
         pem_aware: true,
         max_secret_len: 0,
@@ -74,6 +89,7 @@ struct Rules {
     secret_list: Vec<String>,
     exact: Option<Regex>,
     patterns: Vec<Regex>,
+    pattern_names: Vec<&'static str>,
     pattern_set: Option<RegexSet>,
     pem_aware: bool,
     max_secret_len: usize,
@@ -201,6 +217,7 @@ impl LeakRedactor {
                 secret_list,
                 exact,
                 patterns: DEFAULT_REGEXES.clone(),
+                pattern_names: DEFAULT_PATTERN_NAMES.to_vec(),
                 pattern_set: Some(DEFAULT_REGEX_SET.clone()),
                 pem_aware: true,
                 max_secret_len,
@@ -220,6 +237,7 @@ impl LeakRedactor {
                 secret_list,
                 exact,
                 patterns: Vec::new(),
+                pattern_names: Vec::new(),
                 pattern_set: None,
                 pem_aware: false,
                 max_secret_len,
@@ -229,6 +247,17 @@ impl LeakRedactor {
 
     /// Exact secrets + default patterns + caller-supplied extra patterns.
     pub fn with_extra_patterns<I, S>(secrets: I, extra: &[&str]) -> agent_swarm_core::Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let named: Vec<(&'static str, &str)> = extra.iter().map(|&p| ("custom_pattern", p)).collect();
+        Self::with_named_extra_patterns(secrets, &named)
+    }
+
+    /// Exact secrets + default patterns + caller-supplied named extra patterns,
+    /// all compiled into a single [`RegexSet`] prefilter.
+    pub fn with_named_extra_patterns<I, S>(secrets: I, extra: &[(&'static str, &str)]) -> agent_swarm_core::Result<Self>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
@@ -243,6 +272,7 @@ impl LeakRedactor {
                     secret_list,
                     exact,
                     patterns: DEFAULT_REGEXES.clone(),
+                    pattern_names: DEFAULT_PATTERN_NAMES.to_vec(),
                     pattern_set: Some(DEFAULT_REGEX_SET.clone()),
                     pem_aware: true,
                     max_secret_len,
@@ -250,18 +280,21 @@ impl LeakRedactor {
             });
         }
         let mut patterns = DEFAULT_REGEXES.clone();
-        for p in extra {
+        let mut pattern_names = DEFAULT_PATTERN_NAMES.to_vec();
+        for &(name, p) in extra {
             patterns.push(Regex::new(p).map_err(|e| {
                 agent_swarm_core::SwarmError::InvalidRequest(format!("invalid redaction pattern: {e}"))
             })?);
+            pattern_names.push(name);
         }
-        let pattern_set = RegexSet::new(DEFAULT_PATTERNS.iter().copied().chain(extra.iter().copied()))
+        let pattern_set = RegexSet::new(DEFAULT_PATTERNS.iter().copied().chain(extra.iter().map(|&(_, p)| p)))
             .map_err(|e| agent_swarm_core::SwarmError::InvalidRequest(format!("invalid redaction pattern set: {e}")))?;
         Ok(Self {
             rules: Arc::new(Rules {
                 secret_list,
                 exact,
                 patterns,
+                pattern_names,
                 pattern_set: Some(pattern_set),
                 pem_aware: true,
                 max_secret_len,
@@ -289,6 +322,7 @@ impl LeakRedactor {
                 secret_list,
                 exact,
                 patterns: self.rules.patterns.clone(),
+                pattern_names: self.rules.pattern_names.clone(),
                 pattern_set: self.rules.pattern_set.clone(),
                 pem_aware: self.rules.pem_aware,
                 max_secret_len,
@@ -377,6 +411,61 @@ impl LeakRedactor {
             spans = merge(spans);
         }
         spans
+    }
+
+    /// Scan `text` in a single pass and return `(rule_name, byte_range)` for
+    /// every matched exact secret, named pattern, or unterminated PEM block.
+    #[must_use]
+    pub fn find_named_matches(&self, text: &str) -> Vec<(&'static str, Range<usize>)> {
+        let mut out = Vec::new();
+        let mut pem_covered = Vec::new();
+        if let Some(re) = &self.rules.exact {
+            if self.rules.secret_list.len() > 1 {
+                if re.is_match(text) {
+                    for secret in &self.rules.secret_list {
+                        for (start, matched) in text.match_indices(secret.as_str()) {
+                            out.push(("exact_secret", start..start + matched.len()));
+                        }
+                    }
+                }
+            } else {
+                out.extend(re.find_iter(text).map(|m| ("exact_secret", m.range())));
+            }
+        } else if !self.rules.secret_list.is_empty() {
+            for secret in &self.rules.secret_list {
+                for (start, matched) in text.match_indices(secret.as_str()) {
+                    out.push(("exact_secret", start..start + matched.len()));
+                }
+            }
+        }
+        if let Some(set) = &self.rules.pattern_set {
+            let matches = set.matches(text);
+            if matches.matched_any() {
+                for idx in matches.iter() {
+                    let re = &self.rules.patterns[idx];
+                    let rule_name = self.rules.pattern_names.get(idx).copied().unwrap_or("pattern");
+                    for caps in re.captures_iter(text) {
+                        let m = caps.name("s").or_else(|| caps.get(0));
+                        if let Some(m) = m
+                            && !m.is_empty()
+                        {
+                            if rule_name == "pem_private_key" {
+                                pem_covered.push(m.range());
+                            }
+                            out.push((rule_name, m.range()));
+                        }
+                    }
+                }
+            }
+        }
+        if self.rules.pem_aware && text.contains("-----BEGIN ") {
+            for m in PEM_BEGIN.find_iter(text) {
+                if !pem_covered.iter().any(|s| s.start <= m.start() && m.end() <= s.end) {
+                    out.push(("pem_private_key", m.start()..text.len()));
+                }
+            }
+        }
+        out
     }
 
     /// Whether `text` contains anything that would be redacted.

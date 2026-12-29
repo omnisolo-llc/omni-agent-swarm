@@ -6,7 +6,9 @@
 //! (cloud metadata endpoints, unspecified/multicast IPs, embedded credentials,
 //! and by default public internet hosts).
 
-use agent_swarm_core::{SessionCapsule, SessionId, TaskId, TaskRequest, TaskResult};
+use agent_swarm_core::{
+    SessionCapsule, SessionId, SsrfIpPolicy, TaskId, TaskRequest, TaskResult, check_ssrf_ip, is_forbidden_metadata_host,
+};
 use agent_swarm_proto::{
     PROTOBUF_CONTENT_TYPE, capsule_from_pb, pb, rpc_paths, task_request_to_pb, task_result_from_pb,
 };
@@ -15,15 +17,21 @@ pub mod ai;
 pub use ai::{AiCallRequest, AiCallResponse, DEFAULT_AI_CALL_TIMEOUT, default_harness_order, parse_harness_order};
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full, Limited};
-use hyper::header::{ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST};
+use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST};
 use hyper::{Method, Request, Uri};
-use hyper_util::rt::TokioIo;
+use hyper_util::client::legacy::Client as HyperClient;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use prost::Message as _;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::net::TcpStream;
+use tower::Service;
 
 /// Default per-request HTTP timeout (60s).
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -52,80 +60,10 @@ pub enum SwarmClientError {
     Timeout(Duration),
 }
 
-fn is_rfc1918_v4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
-}
-
-fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
-    let o = v4.octets();
-    v4.is_unspecified()
-        || v4.is_multicast()
-        || o[0] == 0
-        || (o[0] == 169 && o[1] == 254)
-        || o == [100, 100, 100, 200]
-        || o[0] >= 240
-}
-
-fn is_forbidden_ip(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => is_forbidden_v4(v4),
-        IpAddr::V6(v6) => {
-            if v6.is_unspecified() || v6.is_multicast() || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
-                return true;
-            }
-            let s = v6.segments();
-            if (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xffc0) == 0xfec0 {
-                return true;
-            }
-            let emb = |hi: u16, lo: u16| Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
-            // Deprecated IPv4-compatible ::/96 (excluding ::1 loopback and :: unspecified).
-            if s[..6].iter().all(|&x| x == 0) && !v6.is_loopback() {
-                return true;
-            }
-            // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48.
-            if s[0] == 0x0064 && s[1] == 0xff9b && (s[2] == 0 || s[2] == 1) {
-                return is_forbidden_v4(emb(s[6], s[7]));
-            }
-            // 6to4 2002::/16.
-            if s[0] == 0x2002 {
-                return is_forbidden_v4(emb(s[1], s[2]));
-            }
-            false
-        }
-    }
-}
-
-fn is_ula_v6(ip: Ipv6Addr) -> bool {
-    (ip.segments()[0] & 0xfe00) == 0xfc00
-}
-
 fn validate_ip_policy(ip: IpAddr, label: &str, allow_public_hosts: bool) -> Result<(), SwarmClientError> {
-    if is_forbidden_ip(ip) {
-        return Err(SwarmClientError::InvalidEndpoint(format!(
-            "endpoint IP `{label}` rejected by SSRF guard (unspecified/multicast/link-local/IMDS/reserved)"
-        )));
-    }
-    if !allow_public_hosts {
-        let mapped = ip.to_canonical();
-        let private_ok = match mapped {
-            IpAddr::V4(v4) => v4.is_loopback() || is_rfc1918_v4(v4),
-            IpAddr::V6(v6) => {
-                if v6.is_loopback() {
-                    true
-                } else {
-                    let s = v6.segments();
-                    if (s[0] == 0x0064 && s[1] == 0xff9b) || s[0] == 0x2002 { false } else { is_ula_v6(v6) }
-                }
-            }
-        };
-        if !private_ok {
-            return Err(SwarmClientError::InvalidEndpoint(format!(
-                "public IP `{label}` rejected by fail-closed SSRF guard"
-            )));
-        }
-    }
-    Ok(())
+    check_ssrf_ip(ip, SsrfIpPolicy::daemon_client(allow_public_hosts)).map_err(|reason| {
+        SwarmClientError::InvalidEndpoint(format!("endpoint IP `{label}` rejected by SSRF guard ({reason})"))
+    })
 }
 
 fn is_numeric_or_noncanonical_ip_label(host: &str) -> bool {
@@ -142,16 +80,6 @@ fn is_numeric_or_noncanonical_ip_label(host: &str) -> bool {
         return is_num_part(&h);
     }
     h.split('.').all(is_num_part)
-}
-
-fn is_forbidden_metadata_host(host: &str) -> bool {
-    let h = host.trim_end_matches('.').to_ascii_lowercase();
-    h == "metadata"
-        || h == "instance-data"
-        || h == "metadata.internal"
-        || h == "instance-data.ec2.internal"
-        || h.ends_with(".metadata.internal")
-        || (h.starts_with("metadata.") && (h.ends_with(".internal") || h.ends_with(".local")))
 }
 
 fn is_allowed_private_hostname(host: &str) -> bool {
@@ -321,24 +249,84 @@ pub struct HealthzResponse {
     pub version: Option<String>,
 }
 
-struct AbortOnDrop(tokio::task::AbortHandle);
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
+/// SSRF-hardened, connect-time IP-pinning connector for [`HyperClient`].
+///
+/// Every new TCP connection re-resolves DNS and validates every returned address
+/// against the shared [`SsrfIpPolicy`] before dialing, while allowing HTTP/1.1
+/// keep-alive connection pooling across requests.
+#[derive(Clone, Debug)]
+struct PinnedSsrfConnector {
+    host: Arc<str>,
+    port: u16,
+    host_header: Arc<str>,
+    allow_public_hosts: bool,
+}
+
+impl PinnedSsrfConnector {
+    async fn resolve_and_connect(self, uri: Uri) -> Result<TokioIo<TcpStream>, SwarmClientError> {
+        if uri.scheme_str().is_none_or(|s| !s.eq_ignore_ascii_case("http")) {
+            return Err(SwarmClientError::InvalidEndpoint("connector only supports plain http://".into()));
+        }
+        let authority =
+            uri.authority().ok_or_else(|| SwarmClientError::InvalidEndpoint("missing URI authority".into()))?;
+        if !authority.as_str().eq_ignore_ascii_case(&self.host_header) {
+            return Err(SwarmClientError::InvalidEndpoint(format!(
+                "connector authority `{}` does not match pinned endpoint `{}`",
+                authority.as_str(),
+                self.host_header
+            )));
+        }
+        let addrs: Vec<SocketAddr> = if let Ok(ip) = self.host.parse::<IpAddr>() {
+            validate_ip_policy(ip, &self.host, self.allow_public_hosts)?;
+            vec![SocketAddr::new(ip, self.port)]
+        } else {
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((self.host.as_ref(), self.port))
+                .await
+                .map_err(|e| SwarmClientError::Transport(format!("DNS resolution failed for `{}`: {e}", self.host)))?
+                .collect();
+            if resolved.is_empty() {
+                return Err(SwarmClientError::Transport(format!(
+                    "DNS resolution returned no addresses for `{}`",
+                    self.host
+                )));
+            }
+            for addr in &resolved {
+                validate_ip_policy(addr.ip(), &addr.ip().to_string(), self.allow_public_hosts)?;
+            }
+            resolved
+        };
+        let stream =
+            TcpStream::connect(addrs.as_slice()).await.map_err(|e| SwarmClientError::Transport(e.to_string()))?;
+        let _ = stream.set_nodelay(true);
+        Ok(TokioIo::new(stream))
     }
 }
 
-/// Async Protobuf RPC client for `agent-swarmd` with connect-time IP pinning.
+impl Service<Uri> for PinnedSsrfConnector {
+    type Response = TokioIo<TcpStream>;
+    type Error = SwarmClientError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let this = self.clone();
+        Box::pin(this.resolve_and_connect(uri))
+    }
+}
+
+/// Async Protobuf RPC client for `agent-swarmd` with pooled HTTP/1.1 keep-alive
+/// connections and connect-time IP pinning.
 #[derive(Clone)]
 pub struct AgentSwarmClient {
     endpoint: String,
-    host: String,
-    port: u16,
     host_header: String,
-    allow_public_hosts: bool,
     bearer_token: Option<String>,
     request_timeout: Duration,
     poll_interval: Duration,
+    http_client: HyperClient<PinnedSsrfConnector, Full<Bytes>>,
 }
 
 impl fmt::Debug for AgentSwarmClient {
@@ -393,15 +381,24 @@ impl AgentSwarmClient {
         let host = authority.host().trim_matches(['[', ']']).to_owned();
         let port = authority.port_u16().unwrap_or(80);
         let host_header = authority.as_str().to_owned();
+        let connector = PinnedSsrfConnector {
+            host: Arc::from(host),
+            port,
+            host_header: Arc::from(host_header.as_str()),
+            allow_public_hosts: config.allow_public_hosts,
+        };
+        let http_client = HyperClient::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(8)
+            .build(connector);
         Ok(Self {
             endpoint,
-            host,
-            port,
             host_header,
-            allow_public_hosts: config.allow_public_hosts,
             bearer_token,
             request_timeout: config.request_timeout,
             poll_interval: config.poll_interval,
+            http_client,
         })
     }
 
@@ -411,25 +408,10 @@ impl AgentSwarmClient {
         &self.endpoint
     }
 
-    async fn resolve_pinned_addrs(&self) -> Result<Vec<SocketAddr>, SwarmClientError> {
-        if let Ok(ip) = self.host.parse::<IpAddr>() {
-            validate_ip_policy(ip, &self.host, self.allow_public_hosts)?;
-            return Ok(vec![SocketAddr::new(ip, self.port)]);
-        }
-        let resolved: Vec<SocketAddr> = tokio::net::lookup_host((self.host.as_str(), self.port))
-            .await
-            .map_err(|e| SwarmClientError::Transport(format!("DNS resolution failed for `{}`: {e}", self.host)))?
-            .collect();
-        if resolved.is_empty() {
-            return Err(SwarmClientError::Transport(format!(
-                "DNS resolution returned no addresses for `{}`",
-                self.host
-            )));
-        }
-        for addr in &resolved {
-            validate_ip_policy(addr.ip(), &addr.ip().to_string(), self.allow_public_hosts)?;
-        }
-        Ok(resolved)
+    fn build_full_uri(&self, path: &str) -> Result<Uri, SwarmClientError> {
+        format!("http://{}{}", self.host_header, path)
+            .parse::<Uri>()
+            .map_err(|e| SwarmClientError::InvalidEndpoint(format!("invalid request URI for `{path}`: {e}")))
     }
 
     async fn send_pinned(
@@ -441,18 +423,7 @@ impl AgentSwarmClient {
             SwarmClientError::InvalidEndpoint("request timeout exceeds maximum representable deadline".into())
         })?;
         tokio::time::timeout_at(deadline, async {
-            let addrs = self.resolve_pinned_addrs().await?;
-            let stream =
-                TcpStream::connect(addrs.as_slice()).await.map_err(|e| SwarmClientError::Transport(e.to_string()))?;
-            let _ = stream.set_nodelay(true);
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-                .await
-                .map_err(|e| SwarmClientError::Transport(e.to_string()))?;
-            let conn_task = tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            let _abort = AbortOnDrop(conn_task.abort_handle());
-            let resp = sender.send_request(req).await.map_err(|e| SwarmClientError::Transport(e.to_string()))?;
+            let resp = self.http_client.request(req).await.map_err(|e| SwarmClientError::Transport(e.to_string()))?;
             let status = resp.status();
             let headers = resp.headers().clone();
             let limited = Limited::new(resp.into_body(), MAX_RESPONSE_BYTES);
@@ -468,11 +439,11 @@ impl AgentSwarmClient {
 
     /// Probe `GET /healthz`.
     pub async fn healthz(&self) -> Result<HealthzResponse, SwarmClientError> {
+        let uri = self.build_full_uri("/healthz")?;
         let req = Request::builder()
             .method(Method::GET)
-            .uri("/healthz")
+            .uri(uri)
             .header(HOST, &self.host_header)
-            .header(CONNECTION, "close")
             .header(ACCEPT, "application/json")
             .body(Full::new(Bytes::new()))
             .map_err(|e| SwarmClientError::InvalidEndpoint(e.to_string()))?;
@@ -503,11 +474,11 @@ impl AgentSwarmClient {
         Resp: prost::Message + Default,
     {
         validate_rpc_path(rpc_path)?;
+        let uri = self.build_full_uri(rpc_path)?;
         let mut builder = Request::builder()
             .method(Method::POST)
-            .uri(rpc_path)
+            .uri(uri)
             .header(HOST, &self.host_header)
-            .header(CONNECTION, "close")
             .header(CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
             .header(ACCEPT, PROTOBUF_CONTENT_TYPE);
         if let Some(ref token) = self.bearer_token {
@@ -717,17 +688,32 @@ mod tests {
             "http://metadata",
             "http://metadata.internal",
             "http://metadata.goog",
+            "http://sub.metadata.goog.",
+            "http://metadata.google.internal",
             "http://instance-data",
+            "http://168.63.129.16",
+            "http://[::ffff:168.63.129.16]",
             "http://[::ffff:169.254.169.254]",
             "http://[64:ff9b::169.254.169.254]",
+            "http://[64:ff9b::1.1.1.1]",
             "http://[2002:a9fe:a9fe::1]",
+            "http://[2002:0101:0101::1]",
             "http://[::169.254.169.254]",
             "http://[fd00:ec2::254]",
             "http://100.100.100.200",
+            "http://100.64.0.1",
+            "http://[::ffff:100.64.0.1]",
+            "http://192.0.2.1",
+            "http://198.51.100.1",
+            "http://203.0.113.1",
             "http://127.0.0.1:0",
         ] {
-            assert!(validate_swarm_endpoint(bad, false).is_err(), "expected {bad} rejected");
+            assert!(validate_swarm_endpoint(bad, false).is_err(), "expected {bad} rejected (public=false)");
+            assert!(validate_swarm_endpoint(bad, true).is_err(), "expected {bad} rejected (public=true)");
         }
+        // Public hosts allowed only when allow_public_hosts = true.
+        assert!(validate_swarm_endpoint("http://1.1.1.1:7878", true).is_ok());
+        assert!(validate_swarm_endpoint("http://100.128.0.1:7878", true).is_ok());
         assert!(validate_rpc_path("@evil.example.com/x").is_err());
         assert!(validate_rpc_path("//evil.example.com/x").is_err());
         assert!(validate_rpc_path("/ok#frag").is_err());
@@ -983,5 +969,63 @@ mod tests {
         server_task.abort();
         openai_task.abort();
         orch.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn client_reuses_pooled_http1_keepalive_connections_across_clones() {
+        use hyper::server::conn::http1 as server_http1;
+        use hyper::service::service_fn;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let handled = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let accepted_srv = Arc::clone(&accepted);
+        let handled_srv = Arc::clone(&handled);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                let handled_conn = Arc::clone(&handled_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                        handled_conn.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            Ok::<_, std::convert::Infallible>(
+                                hyper::Response::builder()
+                                    .status(200)
+                                    .header(CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from_static(br#"{"status":"ok","version":"0.3.0"}"#)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ =
+                        server_http1::Builder::new().keep_alive(true).serve_connection(TokioIo::new(stream), svc).await;
+                });
+            }
+        });
+
+        let client = AgentSwarmClient::new(SwarmClientConfig::new(format!("http://{addr}"))).unwrap();
+        let cloned = client.clone();
+
+        for i in 0..5 {
+            let c = if i % 2 == 0 { &client } else { &cloned };
+            let hz = c.healthz().await.unwrap();
+            assert_eq!(hz.status, "ok");
+        }
+
+        assert_eq!(handled.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "sequential requests across AgentSwarmClient and its clones must reuse a single pooled TCP connection"
+        );
+
+        server_task.abort();
     }
 }

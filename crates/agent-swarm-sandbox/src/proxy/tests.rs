@@ -13,7 +13,12 @@ fn forbidden_ranges() {
         "172.31.255.255",
         "192.168.1.1",
         "100.64.0.1",
+        "168.63.129.16",
+        "::ffff:168.63.129.16",
         "169.254.169.254",
+        "192.0.2.1",
+        "198.51.100.1",
+        "203.0.113.1",
         "127.0.0.1",
         "0.0.0.0",
         "224.0.0.1",
@@ -67,6 +72,10 @@ fn policy_domains_allowlist_and_exemptions() {
     assert!(p.check("broker.example.com", 443, &[ip("1.2.3.4")]).is_err());
     assert!(p.check("x.paper-api.broker.example.com.", 443, &[ip("1.2.3.4")]).is_err());
     assert!(p.check("metadata.internal", 80, &[ip("1.2.3.4")]).is_err());
+    assert!(p.check("metadata.goog", 80, &[ip("1.2.3.4")]).is_err());
+    assert!(p.check("sub.metadata.goog.", 80, &[ip("1.2.3.4")]).is_err());
+    assert!(p.check("168.63.129.16", 80, &[]).is_err());
+    assert!(p.check("[::ffff:168.63.129.16]", 80, &[]).is_err());
     assert!(p.check("example.com", 443, &[ip("93.184.216.34")]).is_ok());
     assert!(p.check("example.com", 443, &[ip("93.184.216.34"), ip("10.0.0.1")]).is_err());
     assert!(p.check("example.com", 443, &[]).is_err());
