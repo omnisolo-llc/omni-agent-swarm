@@ -1021,3 +1021,86 @@ async fn sentinel_advertise_url_matches_absolute_form_provider_route() {
 
     orch.shutdown(Duration::from_secs(2)).await;
 }
+
+#[tokio::test]
+async fn queued_steering_and_follow_up_messages_deliver_on_reused_session_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let orch = build_mock_orchestrator(
+        &state_dir,
+        Arc::new(AuthPool::new(PoolStrategy::default(), vec![])),
+        Arc::new(UsageLedger::new()),
+        |_| {},
+    );
+
+    let first = orch
+        .run(
+            TaskRequest::new(HarnessKind::Custom("echo".into()), "initial turn")
+                .with_policy(SessionPolicy::fresh_session()),
+        )
+        .await
+        .unwrap();
+    let sid = first.session_id.clone();
+
+    // Enqueue both an operator steering note and a follow-up while the session is idle (`Completed`).
+    orch.hitl_broker()
+        .enqueue_session_message(&sid, "use bullet points", QueuedMessageDelivery::DeliverOnNextStep)
+        .unwrap();
+    orch.hitl_broker()
+        .enqueue_session_message(&sid, "include summary", QueuedMessageDelivery::DeliverWhenIdle)
+        .unwrap();
+    assert_eq!(orch.hitl_broker().list_queued_messages(&sid).len(), 2);
+
+    // Reusing the session must drain and prepend both queued messages into the turn prompt.
+    let second = orch
+        .run(
+            TaskRequest::new(HarnessKind::Custom("echo".into()), "second turn")
+                .with_policy(SessionPolicy::reuse(sid.clone())),
+        )
+        .await
+        .unwrap();
+    assert!(
+        second.output.contains("[Operator Steering]") && second.output.contains("use bullet points"),
+        "missing steering: {}",
+        second.output
+    );
+    assert!(
+        second.output.contains("[Queued Follow-Up]") && second.output.contains("include summary"),
+        "missing follow-up: {}",
+        second.output
+    );
+    assert!(second.output.contains("second turn"), "missing turn prompt: {}", second.output);
+    assert!(
+        orch.hitl_broker().list_queued_messages(&sid).is_empty(),
+        "delivered steering/follow-up messages must be drained from queue & SQLite"
+    );
+
+    // Pending HITL permission MUST prevent queued steering messages from draining on a reused turn.
+    let (_pv, _rx) = orch
+        .hitl_broker()
+        .enqueue_permission(&sid, None, "shell", &json!({"cmd": "ls"}), Some("ls".into()))
+        .unwrap()
+        .unwrap();
+    orch.hitl_broker()
+        .enqueue_session_message(&sid, "must wait for approval", QueuedMessageDelivery::DeliverOnNextStep)
+        .unwrap();
+    let third = orch
+        .run(
+            TaskRequest::new(HarnessKind::Custom("echo".into()), "third turn")
+                .with_policy(SessionPolicy::reuse(sid.clone())),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !third.output.contains("must wait for approval"),
+        "queued steering must NEVER bypass a pending HITL permission: {}",
+        third.output
+    );
+    assert_eq!(
+        orch.hitl_broker().list_queued_messages(&sid).len(),
+        1,
+        "queued steering must remain queued while permission is pending"
+    );
+
+    orch.shutdown(Duration::from_secs(2)).await;
+}

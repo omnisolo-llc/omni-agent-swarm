@@ -9,9 +9,9 @@ use crate::lifecycle::{RecoveryGuardContext, check_recovery_guards};
 use crate::mcp_bridge::{BUILTIN_SWARM_MCP_NAME, SessionMcpScope, SwarmMcpBridge};
 use crate::mcp_proxy::{McpProxyHub, McpRouteGuard};
 use crate::orchestrator_helpers::{
-    AuthLeaseGuard, BudgetReservationGuard, InFlightCreateGuard, build_failover_route_decision, dns_safe_sandbox_id,
-    insert_bounded_entry, is_fallback_eligible_error, quota_frame, record_retired_fence_map,
-    truncate_capsule_to_budget,
+    AuthLeaseGuard, BudgetReservationGuard, InFlightCreateGuard, build_failover_route_decision,
+    compose_prompt_with_queued_messages, dns_safe_sandbox_id, insert_bounded_entry, is_fallback_eligible_error,
+    quota_frame, record_retired_fence_map, truncate_capsule_to_budget,
 };
 use crate::policy_enforcer::PolicyEnforcer;
 use crate::queue::PriorityQueue;
@@ -1471,9 +1471,11 @@ impl SwarmOrchestrator {
         if let Some(e) = self.state.lock().sessions.get_mut(session_id) {
             e.active_task_id = Some(req.task_id.clone());
         }
+        let queued = self.hitl_broker.drain_deliverable_messages(session_id, true);
+        let effective_prompt = compose_prompt_with_queued_messages(&req.prompt, &queued);
         self.hitl_broker.set_attention_state(session_id, SessionAttentionState::Thinking);
         slot_guard.mark_in_turn();
-        let outcome = self.run_turn(record, &sup, &req.prompt, deadline, timeout_ms).await;
+        let outcome = self.run_turn(record, &sup, &effective_prompt, deadline, timeout_ms).await;
         if let Some(e) = self.state.lock().sessions.get_mut(session_id) {
             e.active_task_id = None;
         }
