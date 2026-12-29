@@ -593,3 +593,40 @@ def test_task_result_provenance_round_trip() -> None:
         },
     }
     assert decode_task_result(encode_task_result(res)) == res
+
+
+def test_hitl_and_steering_events_round_trip() -> None:
+    for ev in (
+        {
+            "seq": 10,
+            "task_id": "tsk_hitl",
+            "session_id": "ses_1",
+            "ts_ms": 1700000000010,
+            "type": "permission_requested",
+            "request_id": "perm_1",
+            "tool": "shell",
+            "input_digest": "a" * 64,
+            "ui_nonce": "nonce_1",
+            "command": "cargo test",
+        },
+        {
+            "seq": 11,
+            "task_id": "tsk_hitl",
+            "session_id": "ses_1",
+            "ts_ms": 1700000000011,
+            "type": "question_asked",
+            "question_id": "gate_1",
+            "prompt": "Proceed?",
+            "options": ["yes", "no"],
+        },
+        {
+            "seq": 12,
+            "task_id": "tsk_hitl",
+            "session_id": "ses_1",
+            "ts_ms": 1700000000012,
+            "type": "session_steered",
+            "message_id": "msg_1",
+            "delivery_mode": "deliver_on_next_step",
+        },
+    ):
+        assert decode_swarm_event(encode_swarm_event(ev)) == ev

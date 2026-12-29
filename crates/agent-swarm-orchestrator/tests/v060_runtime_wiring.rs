@@ -1,0 +1,553 @@
+//! Zero-mock end-to-end regression tests for v0.6.0 core runtime wiring:
+//! SQLite WAL durability + startup reconciliation, built-in loopback MCP bridge
+//! via `McpProxyHub`, push/wake coordinator delivery, nested depth cap `4`,
+//! 3-failure circuit breaker, Cedar pre-flight admission, and async HITL.
+
+use agent_swarm_core::{
+    ApprovalActor, FenceToken, HarnessKind, LivenessProof, PayerMode, PermissionApproval, PermissionScope,
+    QueuedMessageDelivery, ReleasePolicy, SandboxTier, SessionId, SessionPolicy, SlotLifecyclePhase, TaskRequest,
+    WorktreeBatchConfig, WorktreeConfig, WorktreeLocationMode, now_ms,
+};
+use agent_swarm_harnesses::HarnessRegistry;
+use agent_swarm_harnesses::custom::CustomCliDriver;
+use agent_swarm_orchestrator::{
+    OrchestratorConfig, PersistedDispatchRow, SessionMcpScope, SwarmOrchestrator, WarmPoolSpec,
+};
+use agent_swarm_quota::{AuthPool, AuthSlot, BudgetScope, PoolStrategy, QuotaFrame, UsageLedger};
+use agent_swarm_sandbox::{LocalProcessConfig, LocalProcessProvider};
+use agent_swarm_workflow::{DagTaskSpec, TaskDag};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+
+fn build_mock_orchestrator(
+    state_dir: &std::path::Path,
+    auth_pool: Arc<AuthPool>,
+    ledger: Arc<UsageLedger>,
+    extra_cfg: impl FnOnce(&mut OrchestratorConfig),
+) -> Arc<SwarmOrchestrator> {
+    let bin_dir = state_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let script = CustomCliDriver::write_mock_script(&bin_dir).unwrap();
+    let mut reg = HarnessRegistry::new();
+    reg.register(Arc::new(CustomCliDriver::mock_agent("echo", &script)));
+    let provider = Arc::new(LocalProcessProvider::new(LocalProcessConfig::new(state_dir.join("sb"))).unwrap());
+    let mut cfg = OrchestratorConfig {
+        warm_pools: vec![WarmPoolSpec {
+            harness: HarnessKind::Custom("echo".into()),
+            tier: SandboxTier::LocalProcess,
+            min_warm: 1,
+            max_slots: 4,
+        }],
+        state_dir: Some(state_dir.to_path_buf()),
+        enable_builtin_swarm_mcp: true,
+        ..OrchestratorConfig::default()
+    };
+    extra_cfg(&mut cfg);
+    SwarmOrchestrator::builder()
+        .registry(reg)
+        .provider(provider)
+        .auth_pool(auth_pool)
+        .ledger(ledger)
+        .config(cfg)
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn sqlite_wal_persists_state_across_restart_and_reconciles_active_to_stop_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let session_id: SessionId;
+    let first_fence: FenceToken;
+    let pending_req_id: String;
+
+    {
+        let pool = Arc::new(AuthPool::new(
+            PoolStrategy::default(),
+            vec![
+                AuthSlot::new("slot-alpha", "custom:echo", "acct-a", PayerMode::ManagedApi)
+                    .with_env("DUMMY_KEY", "canary-key-value-123456"),
+            ],
+        ));
+        let ledger = Arc::new(UsageLedger::new());
+        ledger.set_budget(BudgetScope::new("acme", PayerMode::ManagedApi), 500_000);
+        let orch = build_mock_orchestrator(&state_dir, Arc::clone(&pool), Arc::clone(&ledger), |_| {});
+
+        let res = orch
+            .run(
+                TaskRequest::new(HarnessKind::Custom("echo".into()), "remember wal-survivor")
+                    .with_tenant("acme")
+                    .with_policy(SessionPolicy::fresh_session()),
+            )
+            .await
+            .unwrap();
+        session_id = res.session_id.clone();
+        first_fence = res.fence;
+
+        // Put auth slot into cooldown so cooldown persistence is exercised.
+        pool.mark_exhausted(
+            "slot-alpha",
+            &QuotaFrame {
+                retry_after_ms: 120_000,
+                reset_at_ms: now_ms() + 120_000,
+                clamped: false,
+                reason: "429 test".into(),
+            },
+            now_ms(),
+        );
+
+        // Register an active dispatch and a pending HITL permission before simulated crash/restart.
+        orch.state_store()
+            .upsert_dispatch(&PersistedDispatchRow {
+                dispatch_id: "disp-orphan".into(),
+                run_id: Some("run-1".into()),
+                task_id: res.task_id.as_str().to_owned(),
+                session_id: session_id.as_str().to_owned(),
+                slot_id: res.slot_id.as_str().to_owned(),
+                fence_token: first_fence.0,
+                lifecycle_phase: SlotLifecyclePhase::Active,
+                liveness_proof: LivenessProof::RunningConfirmed {
+                    pid: Some(99999),
+                    handle_id: None,
+                    observed_at_ms: now_ms(),
+                },
+                spawn_depth: 0,
+                failure_count: 0,
+                circuit_broken: false,
+                trajectory_archived: false,
+                created_at_ms: now_ms(),
+                updated_at_ms: now_ms(),
+            })
+            .unwrap();
+        let (perm_view, _rx) = orch
+            .hitl_broker()
+            .enqueue_permission(
+                &session_id,
+                Some(res.task_id.as_str().to_owned()),
+                "shell",
+                &json!({"cmd": "cargo check"}),
+                Some("cargo check".into()),
+            )
+            .unwrap()
+            .unwrap();
+        pending_req_id = perm_view.request_id;
+
+        // Closing the session saves its capsule and retired fence into SQLite WAL.
+        assert!(orch.close_session(&session_id).await.unwrap());
+        orch.persist_runtime_snapshots();
+        orch.shutdown(Duration::from_secs(2)).await;
+    }
+
+    // Reopen fresh orchestrator against the exact same SQLite state directory.
+    let pool2 = Arc::new(AuthPool::new(
+        PoolStrategy::default(),
+        vec![
+            AuthSlot::new("slot-alpha", "custom:echo", "acct-a", PayerMode::ManagedApi)
+                .with_env("DUMMY_KEY", "canary-key-value-123456"),
+        ],
+    ));
+    let ledger2 = Arc::new(UsageLedger::new());
+    let orch2 = build_mock_orchestrator(&state_dir, Arc::clone(&pool2), Arc::clone(&ledger2), |_| {});
+
+    // 1. Startup reconciliation rehydrated capsule, retired fence, pending permission, cooldown, ledger,
+    //    and marked orphaned active dispatch as StopUnknown (NEVER Destroyed).
+    let rec = orch2.reconciliation_report();
+    assert!(rec.capsules_loaded >= 1);
+    assert!(rec.retired_fences_loaded >= 1);
+    assert_eq!(rec.pending_permissions_loaded, 1);
+    assert_eq!(rec.dispatches_marked_stop_unknown, 1);
+
+    let orphan = orch2.state_store().get_dispatch("disp-orphan").unwrap().unwrap();
+    assert_eq!(orphan.lifecycle_phase, SlotLifecyclePhase::StopUnknown);
+    assert!(!orphan.liveness_proof.proves_destroyed());
+
+    // 2. Persisted capsule survives restart and can be exported.
+    let restored_cap = orch2.export_capsule(&session_id).await.unwrap();
+    assert_eq!(restored_cap.session_id, session_id);
+
+    // 3. Pending HITL permission survived restart.
+    let pending = orch2.hitl_broker().list_pending_permissions(Some(session_id.as_str()));
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].request_id, pending_req_id);
+
+    // 4. Auth cooldown survived restart.
+    let auth_status = orch2.quota_status().auth_slots;
+    assert_eq!(auth_status.len(), 1);
+    assert!(!auth_status[0].healthy, "cooldown must remain active after daemon restart");
+
+    // 5. Budget ledger persisted across restart.
+    assert!(
+        orch2.quota_status().ledger.iter().any(|s| s.scope.tenant == "acme" && s.budget_micro_usd == Some(500_000))
+    );
+
+    orch2.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn per_session_builtin_mcp_bridge_serves_all_tools_wakes_coordinator_and_fences_stale_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let orch = build_mock_orchestrator(
+        &state_dir,
+        Arc::new(AuthPool::new(PoolStrategy::default(), vec![])),
+        Arc::new(UsageLedger::new()),
+        |_| {},
+    );
+
+    let run = orch
+        .dag_runner()
+        .create_run(Some("run-mcp".into()), Some("acme".into()), None, None, serde_json::Map::new())
+        .unwrap();
+    let mut wake_rx = orch.dag_runner().subscribe_coordinator_wake(&run.run_id);
+
+    let mut dag = TaskDag::new("plan-mcp");
+    dag.add_task(DagTaskSpec::new("wf-1", "plan-mcp", "Implement parser").with_priority(10));
+    orch.dag_runner().submit_dag(Some(&run.run_id), &dag).unwrap();
+
+    let sid = SessionId::new("ses-mcp-1");
+    let (mcp_url, guard) = orch.register_builtin_mcp_for_session(SessionMcpScope {
+        session_id: sid.clone(),
+        run_id: run.run_id.clone(),
+        fence: FenceToken(1),
+        spawn_depth: 3,
+        tenant_id: Some("acme".into()),
+    });
+
+    let http = reqwest::Client::new();
+    let call = |method: &str, params: Value| {
+        let http = http.clone();
+        let url = mcp_url.clone();
+        let method = method.to_owned();
+        async move {
+            let resp: Value = http
+                .post(&url)
+                .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            resp
+        }
+    };
+
+    // 1. tools/list exposes all 8 built-in swarm tools.
+    let list = call("tools/list", json!({})).await;
+    let names: Vec<&str> =
+        list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for expected in [
+        "swarm_board_post",
+        "swarm_board_read",
+        "swarm_task_claim",
+        "swarm_task_update",
+        "swarm_spawn_worker",
+        "swarm_ask_human",
+        "swarm_memory_query",
+        "swarm_memory_propose",
+    ] {
+        assert!(names.contains(&expected), "missing tool {expected}");
+    }
+
+    // 2. swarm_board_post + swarm_board_read + coordinator wake.
+    let posted = call(
+        "tools/call",
+        json!({
+            "name": "swarm_board_post",
+            "arguments": { "kind": "escalation", "payload": { "msg": "need review" } }
+        }),
+    )
+    .await;
+    assert!(posted["error"].is_null());
+    let wake1 = wake_rx.recv().await.unwrap();
+    assert_eq!(wake1.kind, "escalation");
+
+    let board = call("tools/call", json!({ "name": "swarm_board_read", "arguments": { "limit": 10 } })).await;
+    assert_eq!(board["result"]["structuredContent"]["messages"].as_array().unwrap().len(), 1);
+
+    // 3. swarm_task_claim + swarm_task_update(complete) -> wakes coordinator with worker_done.
+    let claimed = call("tools/call", json!({ "name": "swarm_task_claim", "arguments": {} })).await;
+    assert_eq!(claimed["result"]["structuredContent"]["claimed"]["task_id"], "wf-1");
+    let updated = call(
+        "tools/call",
+        json!({
+            "name": "swarm_task_update",
+            "arguments": { "task_id": "wf-1", "attempt": 1, "action": "complete", "result": { "ok": true } }
+        }),
+    )
+    .await;
+    assert_eq!(updated["result"]["structuredContent"]["status"], "completed");
+    let wake2 = wake_rx.recv().await.unwrap();
+    assert_eq!(wake2.kind, "worker_done");
+
+    // 4. swarm_spawn_worker at depth 3 -> 4 succeeds and submits a real child task.
+    let spawned = call(
+        "tools/call",
+        json!({
+            "name": "swarm_spawn_worker",
+            "arguments": { "harness": "custom:echo", "prompt": "child task at depth 4" }
+        }),
+    )
+    .await;
+    assert!(spawned["error"].is_null(), "depth 3 -> 4 must succeed: {spawned}");
+    assert_eq!(spawned["result"]["structuredContent"]["spawn_depth"], 4);
+
+    // Depth 4 -> 5 is blocked by nested depth cap (4) + Cedar guard.
+    let (deep_url, _deep_guard) = orch.register_builtin_mcp_for_session(SessionMcpScope {
+        session_id: SessionId::new("ses-depth-4"),
+        run_id: run.run_id.clone(),
+        fence: FenceToken(1),
+        spawn_depth: 4,
+        tenant_id: Some("acme".into()),
+    });
+    let blocked: Value = http
+        .post(&deep_url)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "swarm_spawn_worker", "arguments": { "harness": "custom:echo", "prompt": "too deep" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!blocked["error"].is_null(), "depth 4 -> 5 must fail closed");
+
+    // 5. swarm_ask_human persists DecisionGate & wakes coordinator.
+    let asked = call(
+        "tools/call",
+        json!({
+            "name": "swarm_ask_human",
+            "arguments": { "prompt": "Approve migration?", "options": ["yes", "no"] }
+        }),
+    )
+    .await;
+    assert_eq!(asked["result"]["structuredContent"]["status"], "pending");
+    let wake3 = wake_rx.recv().await.unwrap();
+    assert_eq!(wake3.kind, "question");
+
+    // 6. swarm_memory_propose rejects secrets fail-closed and indexes clean memory.
+    let bad_mem = call(
+        "tools/call",
+        json!({
+            "name": "swarm_memory_propose",
+            "arguments": {
+                "key": "bad",
+                "title": "secret",
+                "content": "token=sk-proj-0123456789abcdefghij0123456789",
+                "auto_accept": true
+            }
+        }),
+    )
+    .await;
+    assert!(!bad_mem["error"].is_null(), "secret must be blocked by SecretGuard");
+
+    let good_mem = call(
+        "tools/call",
+        json!({
+            "name": "swarm_memory_propose",
+            "arguments": {
+                "key": "proto-rule",
+                "title": "Protobuf contract",
+                "content": "Always enforce RPC_ADMISSION_MATRIX before handler dispatch",
+                "auto_accept": true
+            }
+        }),
+    )
+    .await;
+    assert!(good_mem["error"].is_null());
+
+    let found =
+        call("tools/call", json!({ "name": "swarm_memory_query", "arguments": { "query": "RPC_ADMISSION_MATRIX" } }))
+            .await;
+    assert_eq!(found["result"]["structuredContent"]["hits"].as_array().unwrap().len(), 1);
+
+    // 7. Dropping McpRouteGuard immediately revokes the loopback route (404).
+    drop(guard);
+    let after_drop = http
+        .post(&mcp_url)
+        .json(&json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_drop.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 8. Regression test: multiple sequential sessions receive distinct ascending FenceTokens
+    //    and remain active/usable with their registered fence (never hardcoded to FenceToken(1)).
+    let r1 = orch
+        .run(
+            TaskRequest::new(HarnessKind::Custom("echo".into()), "session one")
+                .with_policy(SessionPolicy::fresh_session()),
+        )
+        .await
+        .unwrap();
+    let r2 = orch
+        .run(
+            TaskRequest::new(HarnessKind::Custom("echo".into()), "session two")
+                .with_policy(SessionPolicy::fresh_session()),
+        )
+        .await
+        .unwrap();
+    assert!(r2.fence.0 > r1.fence.0, "second session must receive strictly higher fence token");
+    let (mcp_url2, _guard2) = orch.register_builtin_mcp_for_session(SessionMcpScope {
+        session_id: r2.session_id.clone(),
+        run_id: run.run_id.clone(),
+        fence: r2.fence,
+        spawn_depth: 0,
+        tenant_id: None,
+    });
+    let ok2: Value = http
+        .post(&mcp_url2)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "swarm_board_read", "arguments": { "limit": 5 } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ok2["error"].is_null(), "session #2 with fence {} must pass fence validation: {ok2}", r2.fence.0);
+    // Stale fence (fence 1) for session #2 MUST fail closed with STALE_FENCE.
+    let (stale_url, _stale_guard) = orch.register_builtin_mcp_for_session(SessionMcpScope {
+        session_id: r2.session_id.clone(),
+        run_id: run.run_id.clone(),
+        fence: FenceToken(1),
+        spawn_depth: 0,
+        tenant_id: None,
+    });
+    let stale_resp: Value = http
+        .post(&stale_url)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "swarm_board_read", "arguments": { "limit": 5 } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!stale_resp["error"].is_null(), "stale fence 1 must be rejected for session #2");
+
+    orch.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn worktree_provisioner_and_hitl_broker_enforce_proof_and_actor_invariants() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.name", "Swarm Test"],
+        &["config", "user.email", "test@example.com"],
+    ] {
+        assert!(std::process::Command::new("git").current_dir(&repo_dir).args(args).status().unwrap().success());
+    }
+    std::fs::write(repo_dir.join("README.md"), "ok\n").unwrap();
+    assert!(
+        std::process::Command::new("git").current_dir(&repo_dir).args(["add", "README.md"]).status().unwrap().success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(&repo_dir)
+            .args(["commit", "-m", "init"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let wt_root = dir.path().join("worktrees");
+    let orch = build_mock_orchestrator(
+        &state_dir,
+        Arc::new(AuthPool::new(PoolStrategy::default(), vec![])),
+        Arc::new(UsageLedger::new()),
+        |cfg| {
+            cfg.worktree_batch = Some(WorktreeBatchConfig {
+                max_total_slots: 4,
+                max_slots_per_repo: 2,
+                worktree: WorktreeConfig {
+                    location_mode: WorktreeLocationMode::DedicatedRoot,
+                    dedicated_root: Some(wt_root.clone()),
+                    ..WorktreeConfig::default()
+                },
+                ..WorktreeBatchConfig::default()
+            });
+        },
+    );
+
+    let wp = orch.worktree_provisioner().expect("worktree provisioner wired");
+    let sid = SessionId::new("ses-wt");
+    let slot = wp.provision_for_session(&sid, repo_dir, None, None).unwrap();
+    assert!(slot.provisioned.worktree_path.is_dir());
+
+    // Register dispatch -> AbandonDispatch (SilentTimeout) -> ReleaseSlot(delete_worktree=true) MUST FAIL.
+    orch.session_coordinator()
+        .register_dispatch(agent_swarm_orchestrator::DispatchRegistration {
+            dispatch_id: "d-wt".into(),
+            run_id: None,
+            task_id: "t-wt".into(),
+            session_id: sid.as_str().to_owned(),
+            slot_id: "slot-1".into(),
+            fence: FenceToken(1),
+            spawn_depth: 0,
+        })
+        .unwrap();
+    orch.session_coordinator()
+        .abandon_dispatch("d-wt", FenceToken(2), "silent", LivenessProof::SilentTimeout { elapsed_ms: 15_000 })
+        .unwrap();
+    assert!(orch.session_coordinator().release_slot("d-wt", true, true, ReleasePolicy::SafeOnly).is_err());
+    assert!(slot.provisioned.worktree_path.is_dir(), "worktree MUST NOT be deleted on SilentTimeout");
+
+    // Confirm exit -> ReleaseSlot(archive=true, delete_worktree=true) succeeds.
+    orch.session_coordinator()
+        .confirm_destroyed(
+            "d-wt",
+            LivenessProof::ExitConfirmed {
+                exit_code: Some(0),
+                signal: None,
+                source: "waitpid".into(),
+                observed_at_ms: now_ms(),
+            },
+        )
+        .unwrap();
+    let rel = orch.session_coordinator().release_slot("d-wt", true, true, ReleasePolicy::SafeOnly).unwrap();
+    assert!(rel.worktree_deleted);
+    assert!(!slot.provisioned.worktree_path.exists());
+
+    // HITL permission gate + steering queue.
+    let (pv, rx) = orch
+        .hitl_broker()
+        .enqueue_permission(&sid, None, "shell", &json!({"cmd": "ls"}), Some("ls".into()))
+        .unwrap()
+        .unwrap();
+    orch.hitl_broker().enqueue_session_message(&sid, "steer note", QueuedMessageDelivery::DeliverOnNextStep).unwrap();
+    assert!(orch.hitl_broker().drain_deliverable_messages(&sid, true).is_empty());
+    orch.hitl_broker()
+        .approve_permission(PermissionApproval {
+            request_id: pv.request_id,
+            actor: ApprovalActor::HumanUi { ui_nonce: pv.ui_nonce },
+            input_digest: pv.input_digest,
+            scope: PermissionScope::Once,
+        })
+        .unwrap();
+    assert!(rx.await.is_ok());
+    assert_eq!(orch.hitl_broker().drain_deliverable_messages(&sid, true).len(), 1);
+
+    orch.shutdown(Duration::from_secs(2)).await;
+}

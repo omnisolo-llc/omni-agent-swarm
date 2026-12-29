@@ -1117,6 +1117,24 @@ def encode_swarm_event(ev: Mapping[str, Any]) -> bytes:
         if ev.get("error") is not None:
             _emit_string_field(sub, 2, str(ev["error"]), force=True)
         _emit_bytes_field(out, 23, bytes(sub), force=True)
+    elif ev_type == "permission_requested":
+        _emit_string_field(sub, 1, str(ev.get("request_id", "")))
+        _emit_string_field(sub, 2, str(ev.get("tool", "")))
+        _emit_string_field(sub, 3, str(ev.get("input_digest", "")))
+        _emit_string_field(sub, 4, str(ev.get("ui_nonce", "")))
+        if ev.get("command") is not None:
+            _emit_string_field(sub, 5, str(ev["command"]), force=True)
+        _emit_bytes_field(out, 24, bytes(sub), force=True)
+    elif ev_type == "question_asked":
+        _emit_string_field(sub, 1, str(ev.get("question_id", "")))
+        _emit_string_field(sub, 2, str(ev.get("prompt", "")))
+        for opt in ev.get("options", ()):
+            _emit_string_field(sub, 3, str(opt), force=True)
+        _emit_bytes_field(out, 25, bytes(sub), force=True)
+    elif ev_type == "session_steered":
+        _emit_string_field(sub, 1, str(ev.get("message_id", "")))
+        _emit_string_field(sub, 2, str(ev.get("delivery_mode", "")))
+        _emit_bytes_field(out, 26, bytes(sub), force=True)
     elif ev_type:
         raise ValueError(f"unknown event type {ev_type!r}")
     return bytes(out)
@@ -1254,6 +1272,49 @@ def decode_swarm_event(buf: bytes) -> Dict[str, Any]:
                 elif sfn == 2:
                     err_val = _decode_str(swt, sval)
             ev.update({"type": "finished", "status": status_val, "error": err_val})
+        elif fn == 24:
+            req_id, tool, digest, ui_nonce = "", "", "", ""
+            command: Optional[str] = None
+            for sfn, swt, sval in _iter_fields(_expect_bytes(wt, val)):
+                if sfn == 1:
+                    req_id = _decode_str(swt, sval)
+                elif sfn == 2:
+                    tool = _decode_str(swt, sval)
+                elif sfn == 3:
+                    digest = _decode_str(swt, sval)
+                elif sfn == 4:
+                    ui_nonce = _decode_str(swt, sval)
+                elif sfn == 5:
+                    command = _decode_str(swt, sval)
+            pr: Dict[str, Any] = {
+                "type": "permission_requested",
+                "request_id": req_id,
+                "tool": tool,
+                "input_digest": digest,
+                "ui_nonce": ui_nonce,
+            }
+            if command is not None:
+                pr["command"] = command
+            ev.update(pr)
+        elif fn == 25:
+            q_id, prompt = "", ""
+            opts: List[str] = []
+            for sfn, swt, sval in _iter_fields(_expect_bytes(wt, val)):
+                if sfn == 1:
+                    q_id = _decode_str(swt, sval)
+                elif sfn == 2:
+                    prompt = _decode_str(swt, sval)
+                elif sfn == 3:
+                    opts.append(_decode_str(swt, sval))
+            ev.update({"type": "question_asked", "question_id": q_id, "prompt": prompt, "options": opts})
+        elif fn == 26:
+            msg_id, mode = "", ""
+            for sfn, swt, sval in _iter_fields(_expect_bytes(wt, val)):
+                if sfn == 1:
+                    msg_id = _decode_str(swt, sval)
+                elif sfn == 2:
+                    mode = _decode_str(swt, sval)
+            ev.update({"type": "session_steered", "message_id": msg_id, "delivery_mode": mode})
     return ev
 
 

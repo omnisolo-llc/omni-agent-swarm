@@ -486,6 +486,75 @@ pub fn project_trajectory(
                     detail,
                 });
             }
+            SwarmEventKind::PermissionRequested { request_id, tool, input_digest, .. } => {
+                if entries.len() >= opts.max_entries {
+                    summary.truncated = true;
+                    continue;
+                }
+                let raw = format!("request={request_id} tool={tool} digest={input_digest}");
+                let mut detail = String::new();
+                if append_bounded_utf8(
+                    &mut detail,
+                    &raw,
+                    opts.max_entry_bytes,
+                    &mut total_text_bytes,
+                    opts.max_total_text_bytes,
+                ) {
+                    summary.truncated = true;
+                }
+                entries.push(TrajectoryEntry::Lifecycle {
+                    seq: ev.seq,
+                    ts_ms: ev.ts_ms,
+                    event: "permission_requested".to_owned(),
+                    detail,
+                });
+            }
+            SwarmEventKind::QuestionAsked { question_id, prompt, .. } => {
+                if entries.len() >= opts.max_entries {
+                    summary.truncated = true;
+                    continue;
+                }
+                let raw = format!("question={question_id}: {prompt}");
+                let mut detail = String::new();
+                if append_bounded_utf8(
+                    &mut detail,
+                    &raw,
+                    opts.max_entry_bytes,
+                    &mut total_text_bytes,
+                    opts.max_total_text_bytes,
+                ) {
+                    summary.truncated = true;
+                }
+                entries.push(TrajectoryEntry::Lifecycle {
+                    seq: ev.seq,
+                    ts_ms: ev.ts_ms,
+                    event: "question_asked".to_owned(),
+                    detail,
+                });
+            }
+            SwarmEventKind::SessionSteered { message_id, delivery_mode } => {
+                if entries.len() >= opts.max_entries {
+                    summary.truncated = true;
+                    continue;
+                }
+                let raw = format!("message={message_id} mode={delivery_mode}");
+                let mut detail = String::new();
+                if append_bounded_utf8(
+                    &mut detail,
+                    &raw,
+                    opts.max_entry_bytes,
+                    &mut total_text_bytes,
+                    opts.max_total_text_bytes,
+                ) {
+                    summary.truncated = true;
+                }
+                entries.push(TrajectoryEntry::Lifecycle {
+                    seq: ev.seq,
+                    ts_ms: ev.ts_ms,
+                    event: "session_steered".to_owned(),
+                    detail,
+                });
+            }
             SwarmEventKind::Queued { position } => {
                 if result.is_none() && status == "running" {
                     status = "queued".to_owned();

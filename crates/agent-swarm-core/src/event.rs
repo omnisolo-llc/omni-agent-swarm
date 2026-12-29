@@ -72,6 +72,37 @@ pub enum SwarmEventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_call_id: Option<String>,
     },
+    /// An async human-in-the-loop permission request awaiting UI approval or coordinator denial.
+    PermissionRequested {
+        /// Unique permission request identifier.
+        request_id: String,
+        /// Tool / action requested.
+        tool: String,
+        /// Canonical SHA-256 hex digest of the exact tool input.
+        input_digest: String,
+        /// Single-use UI nonce that must be echoed by [`crate::ApprovalActor::HumanUi`].
+        ui_nonce: String,
+        /// Optional shell command preview.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+    },
+    /// A human-in-the-loop question or decision gate raised by an agent.
+    QuestionAsked {
+        /// Unique question / decision gate identifier.
+        question_id: String,
+        /// Prompt displayed to the human operator.
+        prompt: String,
+        /// Suggested answer options, if any.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<String>,
+    },
+    /// A mid-turn steering or queued follow-up message was accepted for the session.
+    SessionSteered {
+        /// Queued message identifier.
+        message_id: String,
+        /// Delivery mode (`deliver_on_next_step` | `deliver_when_idle`).
+        delivery_mode: String,
+    },
     /// Usage update.
     UsageUpdate {
         /// Usage delta.

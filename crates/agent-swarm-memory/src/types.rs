@@ -48,7 +48,9 @@ pub enum ProposalStatus {
 }
 
 impl ProposalStatus {
-    pub(crate) fn as_str(self) -> &'static str {
+    /// Canonical lowercase wire representation.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::Accepted => "accepted",

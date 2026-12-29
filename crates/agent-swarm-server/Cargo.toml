@@ -20,12 +20,15 @@ name = "agent-swarm-guest"
 path = "src/bin/agent-swarm-guest.rs"
 
 [dependencies]
+agent-swarm-client.workspace = true
 agent-swarm-core.workspace = true
 agent-swarm-harnesses.workspace = true
+agent-swarm-memory.workspace = true
 agent-swarm-orchestrator.workspace = true
 agent-swarm-proto.workspace = true
 agent-swarm-quota.workspace = true
 agent-swarm-sandbox.workspace = true
+agent-swarm-workflow.workspace = true
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true

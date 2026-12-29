@@ -20,11 +20,36 @@ The orchestrator handles the parts every team ends up rewriting:
 - **Load balancing**: session-sticky, capability-aware, least-loaded routing
   with a bounded priority queue, backpressure and cancellation.
 - **Quota management**: credential-slot rotation on `429`/exhaustion, harness
-  fallback chains, per-tenant budgets in micro-USD, Prometheus metrics.
-- **Portable session capsules** for cross-worker / cross-harness handoff with
-  an explicit loss report.
-- **Fail-closed isolation**: tier policy, egress proxy with just-in-time
-  credential swapping, streaming secret redaction.
+  fallback chains, `L1`..`L4` model tiering + reset scheduler, per-tenant budgets
+  in micro-USD, Prometheus metrics.
+- **Multi-agent workflow & memory**: durable SQLite WAL `TaskDag`, lease-locked
+  `SqliteTaskQueueStore`, `TeammateMesh` shared board with push/wake coordinator
+  delivery, cross-family `Deliberation`, bi-temporal `MemoryStore` + 32 KiB
+  smart `KnowledgeBase` protected by `SecretGuard`.
+- **Durable daemon state & proof-based safety**: SQLite WAL persistence for
+  `Run`, `Task`, `Dispatch`, `Session`, `SessionCapsule`, `retired_fences`,
+  `PermissionRequest`, `DecisionGate`, `UsageLedger`, `AuthPool` cooldowns, and
+  federation tables (`FederatedDispatch`, `RemoteDispatchAttachment`) with
+  startup reconciliation. Proof-based `Settled` / `Ended` / `StopUnknown` /
+  `Destroyed` separation ensures silence or timeout never proves destruction or
+  triggers automatic worktree deletion; `AbandonDispatch` advances `FenceToken`,
+  `ReleaseSlot` archives trajectory before teardown, nested spawns cap at depth
+  `4`, and a 3-failure per-task circuit breaker stops runaway retry loops.
+- **Async HITL & mid-turn steering**: `PermissionGate` queues non-preapproved
+  tool calls behind `ApprovalActor::HumanUi { ui_nonce }` + canonical SHA-256
+  `input_digest` (coordinators may only deny with reason, never approve), paired
+  with `DecisionGate` questions, mid-turn `SteerSession`, `QueueFollowUp`,
+  and atomic `0600` CAS session checkpoints (`ForkSession` / `RewindSession`).
+- **Per-session loopback MCP bridge**: `McpProxyHub` hosts an ephemeral
+  `/mcp/builtin/{token}` JSON-RPC 2.0 server scoped to each session's `Run` and
+  `FenceToken` (`swarm_board_{post,read}`, `swarm_task_{claim,update}`,
+  `swarm_spawn_worker`, `swarm_ask_human`, `swarm_memory_{query,propose}`).
+- **Fail-closed isolation & declarative RPC admission**: `TierPolicy`, AWS Cedar
+  pre-flight admission (`SandboxCedarGuard`), Sentinel egress proxy with
+  just-in-time credential swapping, streaming secret redaction, and a
+  compile-time declarative RPC caller-admission matrix (`Admin`, `DataPlane`,
+  `Tenant`, `HumanUi`, `SandboxedAgent`) enforced in Axum middleware before
+  handler dispatch.
 
 > [!NOTE]
 > agent-swarm never bundles or redistributes third-party agent binaries.
@@ -78,17 +103,20 @@ flowchart LR
 
 | Crate / package | Purpose |
 | --- | --- |
-| `crates/agent-swarm-core` | Wire types shared by everything: `TaskRequest`, `SessionPolicy`, `SessionCapsule`, `LossReport`, `SwarmEvent`, `TaskResult`, `SandboxTier`, `FenceToken`, `SwarmError` (stable codes + HTTP status), plus durable session checkpoints, lifecycle state machines, and worktree/hygiene helpers. |
+| `crates/agent-swarm-core` | Wire types shared by everything: `TaskRequest`, `SessionPolicy`, `SessionCapsule`, `LossReport`, `SwarmEvent`, `TaskResult`, `SandboxTier`, `FenceToken`, `SwarmError`, digest-bound `PermissionGate`, proof-based `Settled`/`Ended`/`StopUnknown`/`Destroyed` `DispatchSafetyState`, `TrajectoryDocument`, atomic `0600` `SessionCheckpointStore`, and `WorktreeBatchManager` (`git` & `jj`). |
 | `crates/agent-swarm-proto` | Compiled `agent_swarm.v1` Protobuf wire types (`proto/agent_swarm/v1/swarm.proto`) and lossless conversions to/from `agent-swarm-core` domain types. |
-| `crates/agent-swarm-client` | SSRF-hardened async Protobuf HTTP client (`AgentSwarmClient`, `validate_swarm_endpoint`) for calling `agent-swarmd` from Rust services. |
-| `crates/agent-swarm-harnesses` | `AgentHarnessDriver` trait and drivers: generic ACP v1 (JSON-RPC 2.0 over stdio), Codex CLI, Claude Code (BYOK), OpenCode, custom command templates, bounded cancellation-safe stdio framing, and a deterministic mock agent for tests. `SessionSupervisor` adds a gap-aware replay ring buffer, graceful cancel and transcript tracking. |
-| `crates/agent-swarm-sandbox` | `SandboxProvider` trait (`create`, `exec`, `reset_slot`, `pause`, `resume`, `destroy`, `reap_orphans`), fail-closed `TierPolicy`, local / bubblewrap, container, microVM and Kubernetes adapters, `SentinelProxy`, `StreamingLeakRedactor`. |
-| `crates/agent-swarm-quota` | Credential-slot pool with cooldown and rotation, budget ledger per tenant / payer mode, harness fallback decisions. |
-| `crates/agent-swarm-orchestrator` | Warm pool manager, session-policy router, load balancer, bounded priority queue, reaper. |
-| `crates/agent-swarm-server` | `agent-swarmd`: HTTP/Protobuf + JSON/SSE API, bearer auth, Prometheus `/metrics`. |
-| `proto/agent_swarm/v1/swarm.proto` | Canonical self-contained Protobuf contract (`application/x-protobuf` + JSON mirror). |
-| `sdks/python` | `agent-swarm-py`: thin async Protobuf client on `httpx`, typed dicts, policy builders. |
-| `sdks/ts` | `@omnisolo/agent-swarm`: zero-dependency ESM Protobuf client with streaming and SSE parsers. |
+| `crates/agent-swarm-client` | SSRF-hardened async Protobuf HTTP client (`AgentSwarmClient`, `validate_swarm_endpoint`) covering tasks, trajectory, tiering, workflow, HITL, checkpoints, memory, and federation RPCs. |
+| `crates/agent-swarm-workflow` | `TaskDag` (with nested depth cap `4`), lease-locked `SqliteTaskQueueStore` (with 3-failure circuit breaker and `abandon_task_lease`), `TeammateMesh`, and bounded cross-family `Deliberation`. |
+| `crates/agent-swarm-memory` | Secret-scanned (`SecretGuard`) bi-temporal `MemoryStore` (FTS5 BM25 + cosine similarity), 32 KiB smart `KnowledgeBase`, and `MemoryConsolidator`. |
+| `crates/agent-swarm-room` | Signed WebSocket/HTTP room client for external multi-agent collaboration rooms. |
+| `crates/agent-swarm-harnesses` | `AgentHarnessDriver` trait and drivers: generic ACP v1 (JSON-RPC 2.0 over stdio), Codex CLI, Claude Code (BYOK), OpenCode, Direct OpenAI-compatible HTTP API (with Cloudflare AI Gateway free-tier-first routing), custom command templates, bounded cancellation-safe stdio framing, and `SessionSupervisor`. |
+| `crates/agent-swarm-sandbox` | `SandboxProvider` trait (`create`, `exec`, `reset_slot`, `pause`, `resume`, `destroy`, `reap_orphans`), fail-closed `TierPolicy`, `SandboxCedarGuard` (`omni-policy`), local/bubblewrap, Docker/gVisor, microVM and Kubernetes adapters, `SentinelProxy`, `StreamingLeakRedactor`. |
+| `crates/agent-swarm-quota` | Credential-slot pool with cooldown and rotation, `L1`..`L4` model catalog & `QuotaResetScheduler`, budget ledger per tenant / payer mode, harness fallback decisions. |
+| `crates/agent-swarm-orchestrator` | Decomposed runtime: `SwarmOrchestrator`, `OrchestratorStateStore` (SQLite WAL + startup reconciliation), `DagRunner`, `HitlBroker`, `SessionCoordinator`, `WorktreeProvisioner`, `PolicyEnforcer`, `SwarmMcpBridge`, `McpProxyHub`, `WarmPoolManager`, `TieredTaskDispatcher`, `ElasticBurstController`. |
+| `crates/agent-swarm-server` | `agent-swarmd`: unified HTTP/Protobuf + JSON/SSE control plane with compile-time declarative RPC caller-admission middleware (`Admin`/`DataPlane`/`Tenant`/`HumanUi`/`SandboxedAgent`), bearer auth, Prometheus `/metrics`. |
+| `proto/agent_swarm/v1/swarm.proto` | Canonical self-contained `proto3` contract (`application/x-protobuf` + JSON mirror) covering tasks, trajectory, tiering, workflow, HITL, steering, checkpoints, memory, and federation. |
+| `sdks/python` | `agent-swarm-py` (`v0.6.0`): thin async Protobuf/HTTP client on `httpx`, typed dicts, policy builders. |
+| `sdks/ts` | `@omnisolo/agent-swarm` (`v0.6.0`): zero-dependency ESM Protobuf/HTTP client with streaming and SSE parsers. |
 
 ## Session policies
 
@@ -216,7 +244,7 @@ cargo run -p agent-swarm-server --bin agent-swarmd -- \
 
 ```bash
 curl -s localhost:7878/healthz
-# {"status":"ok","version":"0.2.0"}
+# {"status":"ok","version":"0.6.0"}
 
 curl -s -X POST 'localhost:7878/v1/tasks?wait=true' \
   -H "Authorization: Bearer $AGENT_SWARM_TOKEN" -H 'content-type: application/json' \
@@ -233,14 +261,28 @@ All control-plane endpoints support binary Protobuf (`Content-Type: application/
 | `POST /v1/tasks?wait=true` | `200` `TaskResult` (blocks until the task finishes) |
 | `GET /v1/tasks/{id}` | `TaskStatusResponse` (`{task_id, state, result, error}`; `state` ∈ `queued, running, completed, failed, cancelled`) |
 | `GET /v1/tasks/{id}/events?after_seq=N` | Binary varint-framed `SwarmEvent` stream (`Accept: application/x-protobuf`) or SSE (`Accept: text/event-stream`, JSON or base64-Protobuf via `X-Swarm-Format: protobuf`); honours `Last-Event-ID`; closes after `finished` |
+| `GET /v1/tasks/{id}/trajectory` | Projected `TrajectoryDocument` (replay-only) |
 | `POST /v1/tasks/{id}/cancel` | `{cancelled}` |
 | `POST /v1/sessions/{id}/cancel` | `{cancelled}` (cooperative cancel of the in-flight turn) |
 | `GET /v1/sessions/{id}/capsule` | `SessionCapsule` |
 | `DELETE /v1/sessions/{id}` | `{closed}` |
+| `POST /v1/sessions/{id}/{steer,follow-up}` | Queue mid-turn steering (`DeliverOnNextStep`) or idle follow-up (`DeliverWhenIdle`) |
+| `POST /v1/sessions/{id}/{fork,rewind}` | Atomic `0600` CAS session checkpoint fork (depth cap `4`) and rewind |
+| `POST /v1/workflow/{runs,dags,tasks/claim,tasks/update}` | Multi-agent `Run` / `TaskDag` / lease-locked SQLite queue (3-failure circuit breaker) |
+| `POST /v1/dispatches/{abandon,release}` | `AbandonDispatch` (advances `FenceToken` → `stop_unknown`) & `ReleaseSlot` (archive guard) |
+| `POST /v1/workflow/board/{messages,read}` | TeammateMesh board pub/sub with push/wake coordinator delivery |
+| `GET /v1/hitl/permissions`, `POST /v1/hitl/{permissions/resolve,decision-gates,questions/answer}` | Async HITL `PermissionGate` (`HumanUi { ui_nonce }` approves; coordinators deny with reason) & `DecisionGate` |
+| `POST /v1/memory/{query,propose}` | Bi-temporal `MemoryStore` search & `SecretGuard`-scanned memory proposals |
+| `GET /v1/models/tiers`, `POST /v1/models/{select,plan-workflow,buckets}`, `POST /v1/quota/scheduler/{tick,probe-result}` | `L1`..`L4` model tiering, Orchestrator Mode workflow planning, and reset scheduler |
+| `GET /v1/federation/dispatches` | Durable federated burst dispatch history (`FederatedDispatch` + `RemoteDispatchAttachment`) |
 | `GET /v1/pool/status` | `{slots: [{slot_id, harness, tier, state, session_id, tasks_served, dedicated}], queue_depth, live_sessions}` |
-| `GET /v1/quota/status` | `{auth_slots: [{slot_id, provider, account, payer, used_pct, cooldown_until_ms, reset_at_ms, in_flight, total_leases, exhaustions, healthy}], ledger: [{scope: {tenant, payer}, budget_micro_usd, remaining_micro_usd, reserved_micro_usd, spent_micro_usd, input_tokens, output_tokens, cached_input_tokens, tasks}]}` (never exposes secrets) |
+| `GET /v1/quota/status` | `{auth_slots: [...], ledger: [...]}` (never exposes secrets) |
 | `GET /metrics` | Prometheus text |
 | `GET /healthz` | `{status, version}` |
+
+Every route above also has a canonical binary Protobuf RPC under
+`/agent_swarm.v1.AgentSwarmService/*` governed by the compile-time declarative
+caller-admission matrix (`RPC_ADMISSION_MATRIX`).
 
 Errors are `{"error": {"code", "message"}}` with a matching HTTP status, e.g.
 `TASK_NOT_FOUND`/`SESSION_NOT_FOUND` 404, `STALE_FENCE`/`SESSION_BUSY` 409,
@@ -251,7 +293,8 @@ Errors are `{"error": {"code", "message"}}` with a matching HTTP status, e.g.
 Events are flat JSON objects: `{seq, task_id, session_id, ts_ms, type, …}`
 where `type` is one of `queued`, `routed`, `session_started`,
 `agent_message_chunk`, `agent_thought_chunk`, `tool_call`,
-`permission_decision`, `usage_update`, `quota_rotated`, `harness_fallback`,
+`permission_decision`, `permission_requested`, `question_asked`,
+`session_steered`, `usage_update`, `quota_rotated`, `harness_fallback`,
 `capsule_imported`, `log`, `heartbeat`, `finished`.
 
 ## Usage

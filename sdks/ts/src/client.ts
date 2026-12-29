@@ -71,7 +71,7 @@ export interface StreamOptions extends RequestOptions {
   reconnectDelayMs?: number;
 }
 
-const USER_AGENT = "agent-swarm-ts/0.3.0";
+const USER_AGENT = "agent-swarm-ts/0.6.0";
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
 
 function isLoopbackHost(host: string): boolean {
@@ -547,6 +547,146 @@ export class SwarmClient {
       includeAuth: false,
       signal: opts.signal,
     });
+  }
+
+  private async requestJson<T = Record<string, unknown>>(
+    method: string,
+    path: string,
+    body?: Record<string, unknown>,
+    opts: RequestOptions = {},
+  ): Promise<T> {
+    const headers: Record<string, string> = { ...this.headers, accept: "application/json" };
+    const req: RequestInit = { method, headers, redirect: "error" };
+    if (body !== undefined) {
+      headers["content-type"] = "application/json";
+      req.body = JSON.stringify(body);
+    }
+    const signal = combineSignals([
+      opts.signal,
+      Number.isFinite(this.timeoutMs) && this.timeoutMs > 0 ? AbortSignal.timeout(this.timeoutMs) : undefined,
+    ]);
+    if (signal) req.signal = signal;
+    const resp = await this.fetchImpl(this.baseUrl + path, req);
+    return (await SwarmClient.decode(resp)) as T;
+  }
+
+  // -- trajectory, tiering, workflow, HITL, checkpoints, memory, federation --
+
+  getTaskTrajectory(taskId: string, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("GET", `/v1/tasks/${seg(taskId)}/trajectory`, undefined, opts);
+  }
+
+  modelTiers(opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("GET", "/v1/models/tiers", undefined, opts);
+  }
+
+  selectModel(request: Record<string, unknown>, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/models/select", request, opts);
+  }
+
+  planWorkflow(executorCount = 1, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/models/plan-workflow", { executor_count: executorCount }, opts);
+  }
+
+  createRun(request: Record<string, unknown>, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/workflow/runs", request, opts);
+  }
+
+  submitDag(request: Record<string, unknown>, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/workflow/dags", request, opts);
+  }
+
+  claimTask(request: Record<string, unknown>, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/workflow/tasks/claim", request, opts);
+  }
+
+  updateWorkflowTask(request: Record<string, unknown>, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/workflow/tasks/update", request, opts);
+  }
+
+  abandonDispatch(request: Record<string, unknown>, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/dispatches/abandon", request, opts);
+  }
+
+  releaseSlot(request: Record<string, unknown>, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/dispatches/release", request, opts);
+  }
+
+  postMessage(request: Record<string, unknown>, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/workflow/board/messages", request, opts);
+  }
+
+  readBoard(topic: string, limit = 50, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/workflow/board/read", { topic, limit }, opts);
+  }
+
+  startDeliberation(request: Record<string, unknown>, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/workflow/deliberations/start", request, opts);
+  }
+
+  proposeDeliberation(request: Record<string, unknown>, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/workflow/deliberations/propose", request, opts);
+  }
+
+  critiqueDeliberation(request: Record<string, unknown>, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/workflow/deliberations/critique", request, opts);
+  }
+
+  executeDeliberation(deliberationId: string, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/workflow/deliberations/execute", { deliberation_id: deliberationId }, opts);
+  }
+
+  createDecisionGate(request: Record<string, unknown>, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/hitl/decision-gates", request, opts);
+  }
+
+  listPendingPermissions(sessionId?: string, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    return this.requestJson("GET", `/v1/hitl/permissions${qs}`, undefined, opts);
+  }
+
+  resolvePermission(request: Record<string, unknown>, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/hitl/permissions/resolve", request, opts);
+  }
+
+  steerSession(sessionId: string, content: string, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", `/v1/sessions/${seg(sessionId)}/steer`, { content }, opts);
+  }
+
+  queueFollowUp(sessionId: string, content: string, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", `/v1/sessions/${seg(sessionId)}/follow-up`, { content }, opts);
+  }
+
+  answerQuestion(request: Record<string, unknown>, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/hitl/questions/answer", request, opts);
+  }
+
+  forkSession(
+    sessionId: string,
+    request: Record<string, unknown> = {},
+    opts: RequestOptions = {},
+  ): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", `/v1/sessions/${seg(sessionId)}/fork`, request, opts);
+  }
+
+  rewindSession(
+    sessionId: string,
+    request: Record<string, unknown> = {},
+    opts: RequestOptions = {},
+  ): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", `/v1/sessions/${seg(sessionId)}/rewind`, request, opts);
+  }
+
+  queryMemory(request: Record<string, unknown>, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/memory/query", request, opts);
+  }
+
+  proposeMemory(request: Record<string, unknown>, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/memory/propose", request, opts);
+  }
+
+  listFederatedDispatches(opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("GET", "/v1/federation/dispatches", undefined, opts);
   }
 
   /** Raw Prometheus text from `/metrics`. */

@@ -17,10 +17,12 @@
 //! | `GET` | `/metrics` | Prometheus metrics |
 //! | `GET` | `/healthz` | Liveness (unauthenticated) |
 
+pub mod admission;
 pub mod config;
 pub mod proto;
 mod rpc;
 pub mod tiering_routes;
+pub mod workflow_routes;
 
 pub use proto::{PROTOBUF_CONTENT_TYPE, pb};
 
@@ -72,6 +74,10 @@ pub struct RouterOptions {
     pub admin_token: Option<Arc<str>>,
     /// Map of bearer token -> authenticated `tenant_id` (all tokens compared in constant time).
     pub tenant_tokens: HashMap<String, String>,
+    /// Optional human-UI session bearer token mapped to [`CallerScope::HumanUi`].
+    pub human_ui_token: Option<Arc<str>>,
+    /// Map of bearer token -> sandboxed agent session id mapped to [`CallerScope::SandboxedAgent`].
+    pub agent_tokens: HashMap<String, String>,
     /// Explicit lowercase hostnames (without port) allowed in the `Host` header.
     pub allowed_hosts: Vec<String>,
     /// When `true` and `allowed_hosts` is empty, allow non-loopback `Host` headers on authenticated binds.
@@ -105,13 +111,17 @@ pub enum CallerScope {
     DataPlane,
     /// Tenant-scoped caller bound to one canonical `tenant_id`.
     Tenant(String),
+    /// Human operator acting through an authenticated UI session.
+    HumanUi,
+    /// Sandboxed agent caller strictly limited by [`admission::RPC_ADMISSION_MATRIX`].
+    SandboxedAgent(String),
 }
 
 impl CallerScope {
     pub(crate) fn tenant(&self) -> Option<&str> {
         match self {
             Self::Tenant(t) => Some(t.as_str()),
-            Self::Admin | Self::DataPlane => None,
+            Self::Admin | Self::DataPlane | Self::HumanUi | Self::SandboxedAgent(_) => None,
         }
     }
 }
@@ -121,7 +131,9 @@ pub(crate) struct ServerState {
     pub(crate) orchestrator: Arc<SwarmOrchestrator>,
     token: Option<Arc<str>>,
     admin_token: Option<Arc<str>>,
+    human_ui_token: Option<Arc<str>>,
     tenant_tokens: Arc<Vec<(Arc<str>, String)>>,
+    agent_tokens: Arc<Vec<(Arc<str>, String)>>,
     allowed_hosts: Arc<Vec<String>>,
     allow_remote_hosts: bool,
     allowed_origins: Arc<Vec<String>>,
@@ -205,11 +217,11 @@ pub(crate) type NegResult<T> = Result<T, NegotiatedError>;
 
 pub(crate) fn require_operator_read(caller: &CallerScope) -> ApiResult<()> {
     match caller {
-        CallerScope::Admin | CallerScope::DataPlane => Ok(()),
-        CallerScope::Tenant(_) => Err(ApiError::new(
+        CallerScope::Admin | CallerScope::DataPlane | CallerScope::HumanUi => Ok(()),
+        CallerScope::Tenant(_) | CallerScope::SandboxedAgent(_) => Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "FORBIDDEN",
-            "tenant-scoped credentials cannot read global pool, quota, or metrics endpoints",
+            "tenant-scoped or agent credentials cannot read global pool, quota, or metrics endpoints",
         )),
     }
 }
@@ -265,7 +277,7 @@ fn is_cors_safelisted_media(media: &str) -> bool {
         || media.eq_ignore_ascii_case("multipart/form-data")
 }
 
-fn request_wire_format(headers: &HeaderMap, body_non_empty: bool) -> ApiResult<WireFormat> {
+pub(crate) fn request_wire_format(headers: &HeaderMap, body_non_empty: bool) -> ApiResult<WireFormat> {
     let Some(raw) = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
         if body_non_empty {
             return Err(ApiError::new(
@@ -298,7 +310,7 @@ fn accept_q(item: &str) -> f32 {
     1.0
 }
 
-fn response_wire_format(headers: &HeaderMap) -> WireFormat {
+pub(crate) fn response_wire_format(headers: &HeaderMap) -> WireFormat {
     let mut pb_best: Option<(f32, usize)> = None;
     let mut json_best: Option<(f32, usize)> = None;
     if let Some(raw) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) {
@@ -439,7 +451,11 @@ fn is_state_changing(method: &Method) -> bool {
 
 async fn csrf_and_host_guard(State(state): State<ServerState>, req: Request, next: Next) -> Response {
     let fmt = response_wire_format(req.headers());
-    let has_any_auth = state.token.is_some() || state.admin_token.is_some() || !state.tenant_tokens.is_empty();
+    let has_any_auth = state.token.is_some()
+        || state.admin_token.is_some()
+        || state.human_ui_token.is_some()
+        || !state.tenant_tokens.is_empty()
+        || !state.agent_tokens.is_empty();
     let enforce_host = !state.allowed_hosts.is_empty() || !has_any_auth || !state.allow_remote_hosts;
 
     if enforce_host {
@@ -516,7 +532,11 @@ async fn csrf_and_host_guard(State(state): State<ServerState>, req: Request, nex
 }
 
 async fn auth(State(state): State<ServerState>, mut req: Request, next: Next) -> Response {
-    let has_any = state.token.is_some() || state.admin_token.is_some() || !state.tenant_tokens.is_empty();
+    let has_any = state.token.is_some()
+        || state.admin_token.is_some()
+        || state.human_ui_token.is_some()
+        || !state.tenant_tokens.is_empty()
+        || !state.agent_tokens.is_empty();
     let scope = if !has_any {
         Some(CallerScope::Admin)
     } else {
@@ -535,9 +555,19 @@ async fn auth(State(state): State<ServerState>, mut req: Request, next: Next) ->
                         matched = Some(CallerScope::Admin);
                     }
                 }
+                if let Some(ref human_ui) = state.human_ui_token {
+                    if is_valid_configured_token(human_ui) && ct_str_eq(human_ui, presented) && matched.is_none() {
+                        matched = Some(CallerScope::HumanUi);
+                    }
+                }
                 for (tok, tenant) in state.tenant_tokens.iter() {
                     if is_valid_configured_token(tok) && ct_str_eq(tok, presented) && matched.is_none() {
                         matched = Some(CallerScope::Tenant(tenant.clone()));
+                    }
+                }
+                for (tok, agent_id) in state.agent_tokens.iter() {
+                    if is_valid_configured_token(tok) && ct_str_eq(tok, presented) && matched.is_none() {
+                        matched = Some(CallerScope::SandboxedAgent(agent_id.clone()));
                     }
                 }
                 if let Some(ref expected) = state.token {
@@ -597,11 +627,14 @@ pub fn router_with_options(state: AppState, opts: RouterOptions) -> Router {
     };
     let tenant_tokens: Vec<(Arc<str>, String)> =
         opts.tenant_tokens.into_iter().map(|(k, v)| (Arc::from(k), v)).collect();
+    let agent_tokens: Vec<(Arc<str>, String)> = opts.agent_tokens.into_iter().map(|(k, v)| (Arc::from(k), v)).collect();
     let internal = ServerState {
         orchestrator: state.orchestrator,
         token: state.token,
         admin_token: opts.admin_token,
+        human_ui_token: opts.human_ui_token,
         tenant_tokens: Arc::new(tenant_tokens),
+        agent_tokens: Arc::new(agent_tokens),
         allowed_hosts: Arc::new(opts.allowed_hosts.into_iter().map(|h| h.trim().to_ascii_lowercase()).collect()),
         allow_remote_hosts: opts.allow_remote_hosts,
         allowed_origins: Arc::new(opts.allowed_origins),
@@ -618,6 +651,10 @@ pub fn router_with_options(state: AppState, opts: RouterOptions) -> Router {
         .route("/v1/sessions/{id}/cancel", post(cancel_session))
         .route("/v1/sessions/{id}/capsule", get(export_capsule))
         .route("/v1/sessions/{id}", axum::routing::delete(close_session))
+        .route("/v1/sessions/{id}/steer", post(workflow_routes::steer_session_http))
+        .route("/v1/sessions/{id}/follow-up", post(workflow_routes::queue_follow_up_http))
+        .route("/v1/sessions/{id}/fork", post(workflow_routes::fork_session_http))
+        .route("/v1/sessions/{id}/rewind", post(workflow_routes::rewind_session_http))
         .route("/v1/pool/status", get(pool_status))
         .route("/v1/quota/status", get(quota_status))
         .route("/v1/models/tiers", get(tiering_routes::get_model_tiers))
@@ -626,16 +663,72 @@ pub fn router_with_options(state: AppState, opts: RouterOptions) -> Router {
         .route("/v1/models/buckets", post(tiering_routes::update_buckets))
         .route("/v1/quota/scheduler/tick", post(tiering_routes::scheduler_tick))
         .route("/v1/quota/scheduler/probe-result", post(tiering_routes::record_probe_result))
+        .route("/v1/workflow/runs", post(workflow_routes::create_run))
+        .route("/v1/workflow/dags", post(workflow_routes::submit_dag))
+        .route("/v1/workflow/tasks/claim", post(workflow_routes::claim_task))
+        .route("/v1/workflow/tasks/update", post(workflow_routes::update_workflow_task))
+        .route("/v1/dispatches/abandon", post(workflow_routes::abandon_dispatch))
+        .route("/v1/dispatches/release", post(workflow_routes::release_slot))
+        .route("/v1/workflow/board/messages", post(workflow_routes::post_message))
+        .route("/v1/workflow/board/read", post(workflow_routes::read_board))
+        .route("/v1/workflow/deliberations/start", post(workflow_routes::start_deliberation))
+        .route("/v1/workflow/deliberations/propose", post(workflow_routes::propose_deliberation))
+        .route("/v1/workflow/deliberations/critique", post(workflow_routes::critique_deliberation))
+        .route("/v1/workflow/deliberations/execute", post(workflow_routes::execute_deliberation))
+        .route("/v1/hitl/decision-gates", post(workflow_routes::create_decision_gate))
+        .route("/v1/hitl/permissions", get(workflow_routes::list_pending_permissions))
+        .route("/v1/hitl/permissions/resolve", post(workflow_routes::resolve_permission))
+        .route("/v1/hitl/questions/answer", post(workflow_routes::answer_question))
+        .route("/v1/memory/query", post(workflow_routes::query_memory))
+        .route("/v1/memory/propose", post(workflow_routes::propose_memory))
+        .route("/v1/federation/dispatches", get(workflow_routes::list_federated_dispatches))
         .route("/agent_swarm.v1.AgentSwarmService/SubmitTask", post(rpc::rpc_submit_task))
         .route("/agent_swarm.v1.AgentSwarmService/GetTask", post(rpc::rpc_get_task))
         .route("/agent_swarm.v1.AgentSwarmService/StreamEvents", post(rpc::rpc_stream_events))
+        .route("/agent_swarm.v1.AgentSwarmService/GetTaskTrajectory", post(workflow_routes::rpc_get_task_trajectory))
         .route("/agent_swarm.v1.AgentSwarmService/CancelTask", post(rpc::rpc_cancel_task))
         .route("/agent_swarm.v1.AgentSwarmService/CancelSession", post(rpc::rpc_cancel_session))
         .route("/agent_swarm.v1.AgentSwarmService/ExportCapsule", post(rpc::rpc_export_capsule))
         .route("/agent_swarm.v1.AgentSwarmService/CloseSession", post(rpc::rpc_close_session))
         .route("/agent_swarm.v1.AgentSwarmService/GetPoolStatus", post(rpc::rpc_get_pool_status))
         .route("/agent_swarm.v1.AgentSwarmService/GetQuotaStatus", post(rpc::rpc_get_quota_status))
+        .route("/agent_swarm.v1.AgentSwarmService/GetModelTiers", post(workflow_routes::rpc_get_model_tiers))
+        .route("/agent_swarm.v1.AgentSwarmService/SelectModel", post(workflow_routes::rpc_select_model))
+        .route("/agent_swarm.v1.AgentSwarmService/PlanWorkflow", post(workflow_routes::rpc_plan_workflow))
+        .route("/agent_swarm.v1.AgentSwarmService/UpdateBuckets", post(workflow_routes::rpc_update_buckets))
+        .route("/agent_swarm.v1.AgentSwarmService/SchedulerTick", post(workflow_routes::rpc_scheduler_tick))
+        .route("/agent_swarm.v1.AgentSwarmService/RecordProbeResult", post(workflow_routes::rpc_record_probe_result))
+        .route("/agent_swarm.v1.AgentSwarmService/CreateRun", post(workflow_routes::create_run))
+        .route("/agent_swarm.v1.AgentSwarmService/SubmitDag", post(workflow_routes::submit_dag))
+        .route("/agent_swarm.v1.AgentSwarmService/ClaimTask", post(workflow_routes::claim_task))
+        .route("/agent_swarm.v1.AgentSwarmService/UpdateWorkflowTask", post(workflow_routes::update_workflow_task))
+        .route("/agent_swarm.v1.AgentSwarmService/AbandonDispatch", post(workflow_routes::abandon_dispatch))
+        .route("/agent_swarm.v1.AgentSwarmService/ReleaseSlot", post(workflow_routes::release_slot))
+        .route("/agent_swarm.v1.AgentSwarmService/PostMessage", post(workflow_routes::post_message))
+        .route("/agent_swarm.v1.AgentSwarmService/ReadBoard", post(workflow_routes::read_board))
+        .route("/agent_swarm.v1.AgentSwarmService/StartDeliberation", post(workflow_routes::start_deliberation))
+        .route("/agent_swarm.v1.AgentSwarmService/ProposeDeliberation", post(workflow_routes::propose_deliberation))
+        .route("/agent_swarm.v1.AgentSwarmService/CritiqueDeliberation", post(workflow_routes::critique_deliberation))
+        .route("/agent_swarm.v1.AgentSwarmService/ExecuteDeliberation", post(workflow_routes::execute_deliberation))
+        .route("/agent_swarm.v1.AgentSwarmService/CreateDecisionGate", post(workflow_routes::create_decision_gate))
+        .route(
+            "/agent_swarm.v1.AgentSwarmService/ListPendingPermissions",
+            post(workflow_routes::list_pending_permissions),
+        )
+        .route("/agent_swarm.v1.AgentSwarmService/ResolvePermission", post(workflow_routes::resolve_permission))
+        .route("/agent_swarm.v1.AgentSwarmService/SteerSession", post(workflow_routes::steer_session_rpc))
+        .route("/agent_swarm.v1.AgentSwarmService/QueueFollowUp", post(workflow_routes::queue_follow_up_rpc))
+        .route("/agent_swarm.v1.AgentSwarmService/AnswerQuestion", post(workflow_routes::answer_question))
+        .route("/agent_swarm.v1.AgentSwarmService/ForkSession", post(workflow_routes::fork_session_rpc))
+        .route("/agent_swarm.v1.AgentSwarmService/RewindSession", post(workflow_routes::rewind_session_rpc))
+        .route("/agent_swarm.v1.AgentSwarmService/QueryMemory", post(workflow_routes::query_memory))
+        .route("/agent_swarm.v1.AgentSwarmService/ProposeMemory", post(workflow_routes::propose_memory))
+        .route(
+            "/agent_swarm.v1.AgentSwarmService/ListFederatedDispatches",
+            post(workflow_routes::list_federated_dispatches),
+        )
         .route("/metrics", get(metrics))
+        .route_layer(middleware::from_fn(admission::rpc_admission_guard))
         .route_layer(middleware::from_fn_with_state(internal.clone(), auth));
     Router::new()
         .route("/healthz", get(healthz))

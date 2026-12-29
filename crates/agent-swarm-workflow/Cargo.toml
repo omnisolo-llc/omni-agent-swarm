@@ -12,6 +12,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+agent-swarm-core.workspace = true
 parking_lot.workspace = true
 petgraph.workspace = true
 rusqlite.workspace = true

@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use agent_swarm_core::{DEFAULT_CIRCUIT_BREAKER_FAILURES, LivenessProof, SlotLifecyclePhase};
 use parking_lot::Mutex;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -83,6 +84,25 @@ pub struct TaskRecord {
     pub result: Option<Value>,
     /// Last error text.
     pub error_text: Option<String>,
+    /// Nested worker spawn depth (`<= 4`).
+    #[serde(default)]
+    pub spawn_depth: u32,
+    /// Monotonic ownership fence token advanced on lease claim and `abandon_task_lease`.
+    #[serde(default)]
+    pub fence_token: u64,
+    /// Proof-based lifecycle phase (`active`, `settled`, `ended`, `stop_unknown`, `destroyed`).
+    #[serde(default = "default_ended_phase")]
+    pub lifecycle_phase: SlotLifecyclePhase,
+    /// Consecutive failure count tracked for the 3-failure per-task circuit breaker.
+    #[serde(default)]
+    pub failure_count: u32,
+    /// Whether the 3-failure per-task circuit breaker has tripped.
+    #[serde(default)]
+    pub circuit_broken: bool,
+}
+
+fn default_ended_phase() -> SlotLifecyclePhase {
+    SlotLifecyclePhase::Ended
 }
 
 /// A task returned from a successful claim (status is `InProgress`, lease fields set).
@@ -166,6 +186,24 @@ pub trait TaskQueueStore: Send + Sync {
     fn plan_progress(&self, plan_id: &str) -> Result<PlanProgress>;
     /// Reads one task.
     fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>>;
+    /// Lists all tasks belonging to a plan in deterministic authoring order.
+    fn list_tasks_for_plan(&self, plan_id: &str) -> Result<Vec<TaskRecord>>;
+    /// Lists all persisted plan ids.
+    fn list_plans(&self) -> Result<Vec<String>>;
+    /// Abandons an active dispatch without claiming the underlying process is destroyed:
+    /// strictly advances `fence_token`, marks `lifecycle_phase = 'stop_unknown'`, and
+    /// refuses blind requeue so silent/timed-out workers never corrupt worktrees.
+    fn abandon_task_lease(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        expected_attempt: u32,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<TaskRecord>;
+    /// Marks a task's underlying worker process as `Destroyed`. Fails closed unless
+    /// `proof` is [`LivenessProof::ExitConfirmed`].
+    fn mark_task_destroyed(&self, task_id: &str, proof: &LivenessProof, now_ms: i64) -> Result<TaskRecord>;
 }
 
 const SCHEMA: &str = "
@@ -190,6 +228,11 @@ CREATE TABLE IF NOT EXISTS workflow_tasks (
     max_attempts INTEGER NOT NULL,
     result_json TEXT,
     error_text TEXT,
+    spawn_depth INTEGER NOT NULL DEFAULT 0,
+    fence_token INTEGER NOT NULL DEFAULT 0,
+    lifecycle_phase TEXT NOT NULL DEFAULT 'ended',
+    failure_count INTEGER NOT NULL DEFAULT 0,
+    circuit_broken INTEGER NOT NULL DEFAULT 0,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL
 );
@@ -199,10 +242,12 @@ CREATE INDEX IF NOT EXISTS idx_workflow_tasks_plan ON workflow_tasks(plan_id);
 
 const COLS: &str = "task_id, plan_id, title, description, priority, status, dependencies_json, \
     payload_json, required_role, assigned_agent_id, lease_expires_at_ms, attempt, max_attempts, \
-    result_json, error_text";
+    result_json, error_text, spawn_depth, fence_token, lifecycle_phase, failure_count, circuit_broken";
 
 const SELECT_CLAIMABLE: &str = "SELECT t.task_id FROM workflow_tasks t
-    WHERE (?2 IS NULL OR t.required_role IS NULL OR t.required_role = ?2)
+    WHERE t.circuit_broken = 0
+      AND t.lifecycle_phase <> 'stop_unknown'
+      AND (?2 IS NULL OR t.required_role IS NULL OR t.required_role = ?2)
       AND ((t.status = 'pending' AND NOT EXISTS (
               SELECT 1 FROM json_each(t.dependencies_json) d
               JOIN workflow_tasks p ON p.task_id = d.value WHERE p.status <> 'completed'))
@@ -239,6 +284,14 @@ fn row_to_record(row: &Row<'_>) -> rusqlite::Result<TaskRecord> {
         max_attempts: row.get(12)?,
         result: opt_json(row, 13)?,
         error_text: row.get(14)?,
+        spawn_depth: row.get(15)?,
+        fence_token: row.get::<_, i64>(16)?.max(0) as u64,
+        lifecycle_phase: {
+            let phase_raw: String = row.get(17)?;
+            SlotLifecyclePhase::parse_wire(&phase_raw).unwrap_or(SlotLifecyclePhase::Ended)
+        },
+        failure_count: row.get(18)?,
+        circuit_broken: row.get::<_, i64>(19)? != 0,
     })
 }
 
@@ -292,7 +345,16 @@ impl SqliteTaskQueueStore {
              PRAGMA busy_timeout = 5000;",
         )?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn: Mutex::new(conn), default_max_attempts: 3 })
+        for ddl in [
+            "ALTER TABLE workflow_tasks ADD COLUMN spawn_depth INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE workflow_tasks ADD COLUMN fence_token INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE workflow_tasks ADD COLUMN lifecycle_phase TEXT NOT NULL DEFAULT 'ended'",
+            "ALTER TABLE workflow_tasks ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE workflow_tasks ADD COLUMN circuit_broken INTEGER NOT NULL DEFAULT 0",
+        ] {
+            let _ = conn.execute(ddl, []);
+        }
+        Ok(Self { conn: Mutex::new(conn), default_max_attempts: DEFAULT_CIRCUIT_BREAKER_FAILURES })
     }
 
     /// Sets the `max_attempts` stamped on tasks enqueued from now on (minimum 1).
@@ -328,7 +390,8 @@ impl SqliteTaskQueueStore {
             let Some(id) = id else { return Ok(None) };
             tx.execute(
                 "UPDATE workflow_tasks SET status = 'in_progress', assigned_agent_id = ?1, \
-                 lease_expires_at_ms = ?2, attempt = attempt + 1, error_text = NULL, \
+                 lease_expires_at_ms = ?2, attempt = attempt + 1, fence_token = fence_token + 1, \
+                 lifecycle_phase = 'active', error_text = NULL, \
                  updated_at_ms = ?3 WHERE task_id = ?4",
                 params![agent_id, now_ms.saturating_add(lease_ttl_ms), now_ms, id],
             )?;
@@ -420,8 +483,9 @@ impl TaskQueueStore for SqliteTaskQueueStore {
                 tx.execute(
                     "INSERT INTO workflow_tasks (task_id, plan_id, title, description, priority, \
                      status, dependencies_json, payload_json, required_role, max_attempts, \
+                     spawn_depth, fence_token, lifecycle_phase, failure_count, circuit_broken, \
                      created_at_ms, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, \
-                     ?8, ?9, ?10, ?10)",
+                     ?8, ?9, ?10, 0, 'ended', 0, 0, ?11, ?11)",
                     params![
                         t.task_id,
                         plan_id,
@@ -432,6 +496,7 @@ impl TaskQueueStore for SqliteTaskQueueStore {
                         serde_json::to_string(&t.payload)?,
                         t.required_role,
                         max_attempts,
+                        t.spawn_depth,
                         now_ms
                     ],
                 )?;
@@ -489,7 +554,8 @@ impl TaskQueueStore for SqliteTaskQueueStore {
             require_holder(tx, task_id, agent_id, expected_attempt, now_ms)?;
             tx.execute(
                 "UPDATE workflow_tasks SET status = 'completed', result_json = ?1, \
-                 lease_expires_at_ms = NULL, error_text = NULL, updated_at_ms = ?2 \
+                 lease_expires_at_ms = NULL, lifecycle_phase = 'settled', failure_count = 0, \
+                 error_text = NULL, updated_at_ms = ?2 \
                  WHERE task_id = ?3",
                 params![text, now_ms, task_id],
             )?;
@@ -508,12 +574,20 @@ impl TaskQueueStore for SqliteTaskQueueStore {
     ) -> Result<TaskStatus> {
         self.write(|tx| {
             let (attempt, max) = require_holder(tx, task_id, agent_id, expected_attempt, now_ms)?;
-            let status = if retryable && attempt < max { TaskStatus::Pending } else { TaskStatus::Failed };
+            let prev_failures: u32 =
+                tx.query_row("SELECT failure_count FROM workflow_tasks WHERE task_id = ?1", params![task_id], |r| {
+                    r.get(0)
+                })?;
+            let next_failures = prev_failures.saturating_add(1);
+            let tripped = next_failures >= DEFAULT_CIRCUIT_BREAKER_FAILURES;
+            let status = if retryable && attempt < max && !tripped { TaskStatus::Pending } else { TaskStatus::Failed };
+            let phase = if status == TaskStatus::Pending { "ended" } else { "settled" };
             tx.execute(
                 "UPDATE workflow_tasks SET status = ?1, assigned_agent_id = NULL, \
-                 lease_expires_at_ms = NULL, error_text = ?2, updated_at_ms = ?3 \
-                 WHERE task_id = ?4",
-                params![status.as_str(), err, now_ms, task_id],
+                 lease_expires_at_ms = NULL, lifecycle_phase = ?2, failure_count = ?3, \
+                 circuit_broken = ?4, error_text = ?5, updated_at_ms = ?6 \
+                 WHERE task_id = ?7",
+                params![status.as_str(), phase, next_failures, i64::from(tripped), err, now_ms, task_id],
             )?;
             if status == TaskStatus::Failed {
                 cascade_cancel(tx, now_ms)?;
@@ -552,5 +626,66 @@ impl TaskQueueStore for SqliteTaskQueueStore {
 
     fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>> {
         read_task(&self.conn.lock(), task_id)
+    }
+
+    fn list_tasks_for_plan(&self, plan_id: &str) -> Result<Vec<TaskRecord>> {
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare(&format!("SELECT {COLS} FROM workflow_tasks WHERE plan_id = ?1 ORDER BY rowid ASC"))?;
+        let rows = stmt.query_map(params![plan_id], row_to_record)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    fn list_plans(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT plan_id FROM workflow_plans ORDER BY created_at_ms ASC, plan_id ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    fn abandon_task_lease(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        expected_attempt: u32,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<TaskRecord> {
+        self.write(|tx| {
+            require_holder(tx, task_id, agent_id, expected_attempt, now_ms)?;
+            tx.execute(
+                "UPDATE workflow_tasks SET assigned_agent_id = NULL, lease_expires_at_ms = NULL, \
+                 fence_token = fence_token + 1, lifecycle_phase = 'stop_unknown', \
+                 error_text = ?1, updated_at_ms = ?2 WHERE task_id = ?3",
+                params![reason, now_ms, task_id],
+            )?;
+            read_task(tx, task_id)?.ok_or_else(|| WorkflowError::NotFound(format!("task {task_id}")))
+        })
+    }
+
+    fn mark_task_destroyed(&self, task_id: &str, proof: &LivenessProof, now_ms: i64) -> Result<TaskRecord> {
+        if !proof.proves_destroyed() {
+            return Err(WorkflowError::InvalidArgument(
+                "cannot mark task destroyed without LivenessProof::ExitConfirmed".into(),
+            ));
+        }
+        self.write(|tx| {
+            let changed = tx.execute(
+                "UPDATE workflow_tasks SET lifecycle_phase = 'destroyed', updated_at_ms = ?1 WHERE task_id = ?2",
+                params![now_ms, task_id],
+            )?;
+            if changed == 0 {
+                return Err(WorkflowError::NotFound(format!("task {task_id}")));
+            }
+            read_task(tx, task_id)?.ok_or_else(|| WorkflowError::NotFound(format!("task {task_id}")))
+        })
     }
 }

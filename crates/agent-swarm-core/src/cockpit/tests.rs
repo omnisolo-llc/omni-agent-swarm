@@ -267,3 +267,28 @@ fn queued_message_delivery_modes() {
     }
     assert_eq!(QueuedMessageDelivery::default(), DeliverOnNextStep);
 }
+
+#[test]
+fn coordinator_may_only_deny_with_reason_and_never_approve() {
+    let mut gate = PermissionGate::new();
+    let (req, digest) = request("r-coord", Some("cargo test"));
+    gate.register(req).unwrap();
+    let coord = ApprovalActor::Coordinator { coordinator_id: "coord-1".into() };
+    let bg = ApprovalActor::BackgroundAgent { agent_id: "bg-1".into() };
+
+    // Coordinator cannot approve.
+    assert_eq!(
+        gate.approve(approval("r-coord", coord.clone(), &digest, PermissionScope::Once)),
+        Err(PermissionGateError::NonHumanActor)
+    );
+    // Coordinator cannot deny with empty reason.
+    assert_eq!(gate.deny_with_reason("r-coord", &coord, "   "), Err(PermissionGateError::EmptyDenialReason));
+    // Background agent cannot deny even with reason.
+    assert_eq!(gate.deny_with_reason("r-coord", &bg, "redirecting"), Err(PermissionGateError::NonHumanActor));
+    // Coordinator CAN deny with a concrete reason to redirect the worker.
+    let denial = gate.deny_with_reason("r-coord", &coord, "use read-only tool instead").unwrap();
+    assert_eq!(denial.actor_kind, "coordinator");
+    assert_eq!(denial.coordinator_id.as_deref(), Some("coord-1"));
+    assert_eq!(denial.reason, "use read-only tool instead");
+    assert_eq!(gate.pending_count(), 0);
+}

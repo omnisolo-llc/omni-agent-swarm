@@ -1225,6 +1225,25 @@ export function encodeSwarmEvent(ev: SwarmEvent): Uint8Array {
       if (ev.error != null) sub.stringField(2, ev.error, true);
       w.bytesField(23, sub.finish(), true);
       break;
+    case "permission_requested":
+      sub.stringField(1, ev.request_id);
+      sub.stringField(2, ev.tool);
+      sub.stringField(3, ev.input_digest);
+      sub.stringField(4, ev.ui_nonce);
+      if (ev.command !== undefined) sub.stringField(5, ev.command, true);
+      w.bytesField(24, sub.finish(), true);
+      break;
+    case "question_asked":
+      sub.stringField(1, ev.question_id);
+      sub.stringField(2, ev.prompt);
+      for (const opt of ev.options) sub.stringField(3, opt, true);
+      w.bytesField(25, sub.finish(), true);
+      break;
+    case "session_steered":
+      sub.stringField(1, ev.message_id);
+      sub.stringField(2, ev.delivery_mode);
+      w.bytesField(26, sub.finish(), true);
+      break;
   }
   return w.finish();
 }
@@ -1347,6 +1366,45 @@ export function decodeSwarmEvent(buf: Uint8Array): SwarmEvent {
         else if (sf.fieldNo === 2) error = decodeStr(sf);
       }
       Object.assign(header, { type: "finished", status, error });
+    } else if (f.fieldNo === 24) {
+      let request_id = "";
+      let tool = "";
+      let input_digest = "";
+      let ui_nonce = "";
+      let command: string | undefined;
+      for (const sf of iterFields(expectBytes(f))) {
+        if (sf.fieldNo === 1) request_id = decodeStr(sf);
+        else if (sf.fieldNo === 2) tool = decodeStr(sf);
+        else if (sf.fieldNo === 3) input_digest = decodeStr(sf);
+        else if (sf.fieldNo === 4) ui_nonce = decodeStr(sf);
+        else if (sf.fieldNo === 5) command = decodeStr(sf);
+      }
+      Object.assign(header, {
+        type: "permission_requested",
+        request_id,
+        tool,
+        input_digest,
+        ui_nonce,
+        ...(command !== undefined ? { command } : {}),
+      });
+    } else if (f.fieldNo === 25) {
+      let question_id = "";
+      let prompt = "";
+      const options: string[] = [];
+      for (const sf of iterFields(expectBytes(f))) {
+        if (sf.fieldNo === 1) question_id = decodeStr(sf);
+        else if (sf.fieldNo === 2) prompt = decodeStr(sf);
+        else if (sf.fieldNo === 3) options.push(decodeStr(sf));
+      }
+      Object.assign(header, { type: "question_asked", question_id, prompt, options });
+    } else if (f.fieldNo === 26) {
+      let message_id = "";
+      let delivery_mode = "";
+      for (const sf of iterFields(expectBytes(f))) {
+        if (sf.fieldNo === 1) message_id = decodeStr(sf);
+        else if (sf.fieldNo === 2) delivery_mode = decodeStr(sf);
+      }
+      Object.assign(header, { type: "session_steered", message_id, delivery_mode });
     }
   }
   return header as unknown as SwarmEvent;

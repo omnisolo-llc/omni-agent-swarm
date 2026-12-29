@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use agent_swarm_core::DEFAULT_MAX_NESTED_SPAWN_DEPTH;
 use petgraph::Direction;
 use petgraph::algo::{is_cyclic_directed, toposort};
 use petgraph::graph::{DiGraph, NodeIndex};
@@ -34,6 +35,9 @@ pub struct DagTaskSpec {
     /// Optional role an agent must hold to claim this task.
     #[serde(default)]
     pub required_role: Option<String>,
+    /// Nested worker spawn depth (`0` = root; capped at [`DEFAULT_MAX_NESTED_SPAWN_DEPTH`] = `4`).
+    #[serde(default)]
+    pub spawn_depth: u32,
 }
 
 impl DagTaskSpec {
@@ -48,7 +52,14 @@ impl DagTaskSpec {
             dependencies: Vec::new(),
             payload: Value::Null,
             required_role: None,
+            spawn_depth: 0,
         }
+    }
+
+    /// Sets the nested spawn depth (`<= DEFAULT_MAX_NESTED_SPAWN_DEPTH`).
+    pub fn with_spawn_depth(mut self, depth: u32) -> Self {
+        self.spawn_depth = depth;
+        self
     }
 
     /// Sets the dependency list.
@@ -202,6 +213,12 @@ impl TaskDag {
             }
             if !seen.insert(spec.task_id.as_str()) {
                 return bad(format!("duplicate task id {}", spec.task_id));
+            }
+            if spec.spawn_depth > DEFAULT_MAX_NESTED_SPAWN_DEPTH {
+                return bad(format!(
+                    "task {} spawn_depth {} exceeds nested depth cap {}",
+                    spec.task_id, spec.spawn_depth, DEFAULT_MAX_NESTED_SPAWN_DEPTH
+                ));
             }
         }
         for spec in self.tasks() {

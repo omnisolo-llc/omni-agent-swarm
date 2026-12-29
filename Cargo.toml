@@ -16,7 +16,7 @@ members = [
 exclude = []
 
 [workspace.package]
-version = "0.3.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -29,16 +29,16 @@ categories = ["development-tools", "asynchronous"]
 
 [workspace.dependencies]
 # Internal crates
-agent-swarm-core = { path = "crates/agent-swarm-core", version = "0.3.0" }
-agent-swarm-proto = { path = "crates/agent-swarm-proto", version = "0.3.0" }
-agent-swarm-client = { path = "crates/agent-swarm-client", version = "0.3.0" }
-agent-swarm-harnesses = { path = "crates/agent-swarm-harnesses", version = "0.3.0" }
-agent-swarm-memory = { path = "crates/agent-swarm-memory", version = "0.3.0" }
-agent-swarm-quota = { path = "crates/agent-swarm-quota", version = "0.3.0" }
-agent-swarm-room = { path = "crates/agent-swarm-room", version = "0.3.0" }
-agent-swarm-sandbox = { path = "crates/agent-swarm-sandbox", version = "0.3.0" }
-agent-swarm-orchestrator = { path = "crates/agent-swarm-orchestrator", version = "0.3.0" }
-agent-swarm-workflow = { path = "crates/agent-swarm-workflow", version = "0.3.0" }
+agent-swarm-core = { path = "crates/agent-swarm-core", version = "0.6.0" }
+agent-swarm-proto = { path = "crates/agent-swarm-proto", version = "0.6.0" }
+agent-swarm-client = { path = "crates/agent-swarm-client", version = "0.6.0" }
+agent-swarm-harnesses = { path = "crates/agent-swarm-harnesses", version = "0.6.0" }
+agent-swarm-memory = { path = "crates/agent-swarm-memory", version = "0.6.0" }
+agent-swarm-quota = { path = "crates/agent-swarm-quota", version = "0.6.0" }
+agent-swarm-room = { path = "crates/agent-swarm-room", version = "0.6.0" }
+agent-swarm-sandbox = { path = "crates/agent-swarm-sandbox", version = "0.6.0" }
+agent-swarm-orchestrator = { path = "crates/agent-swarm-orchestrator", version = "0.6.0" }
+agent-swarm-workflow = { path = "crates/agent-swarm-workflow", version = "0.6.0" }
 
 # Third-party (permissive licenses only; see deny.toml)
 async-trait = "0.1"

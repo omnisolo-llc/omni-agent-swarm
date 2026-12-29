@@ -1,0 +1,689 @@
+//! Async Human-in-the-Loop (HITL) permission queue, DecisionGate / Question
+//! broker, and mid-turn steering / queued follow-up message controller.
+//!
+//! Backed by [`agent_swarm_core::PermissionGate`] and persisted in
+//! [`crate::state_store::OrchestratorStateStore`]:
+//! * Only [`ApprovalActor::HumanUi`] presenting the exact `ui_nonce` and
+//!   `canonical_tool_input_digest` may **approve** a pending permission request.
+//! * A [`ApprovalActor::Coordinator`] may **deny with reason** to redirect a
+//!   worker (and is always forbidden from approving).
+//! * [`ApprovalActor::BackgroundAgent`] is always rejected.
+//! * Blocking tool calls park on a `tokio::sync::oneshot` channel while emitting
+//!   [`SwarmEventKind::PermissionRequested`], and wake immediately on resolution.
+
+use crate::policy_enforcer::PolicyEnforcer;
+use crate::state_store::{DecisionGateRecord, OrchestratorStateStore};
+use agent_swarm_core::{
+    ApprovalActor, PendingPermissionRequest, PermissionApproval, PermissionDenial, PermissionGate, PermissionGrant,
+    QueuedMessageDelivery, Result, SessionAttentionState, SessionId, SwarmError, SwarmEvent, SwarmEventKind, TaskId,
+    canonical_tool_input_digest, now_ms, should_deliver_queued_message,
+};
+use agent_swarm_harnesses::driver::{PermissionHook, PermissionOption, PermissionRequest};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+/// Decision delivered to a waiting tool-call permission waiter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "resolution", rename_all = "snake_case")]
+pub enum PermissionResolution {
+    Approved { grant: PermissionGrant },
+    Denied { denial: PermissionDenial },
+}
+
+/// Queued steering or follow-up message bound to a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedSessionMessage {
+    pub message_id: String,
+    pub session_id: String,
+    pub content: String,
+    pub delivery: QueuedMessageDelivery,
+    pub created_at_ms: u64,
+    pub paused_on_failure: bool,
+}
+
+/// Snapshot of a pending permission request plus available agent options.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPermissionView {
+    pub request_id: String,
+    pub session_id: String,
+    pub task_id: Option<String>,
+    pub tool_name: String,
+    pub input_digest: String,
+    pub command: Option<String>,
+    pub ui_nonce: String,
+    pub created_at_ms: u64,
+}
+
+type EventCallback = Arc<dyn Fn(&SessionId, SwarmEventKind) + Send + Sync>;
+type CoordinatorWakeCallback = Arc<dyn Fn(&str, &str, Value) + Send + Sync>;
+
+struct Inner {
+    gate: PermissionGate,
+    waiters: HashMap<String, oneshot::Sender<PermissionResolution>>,
+    task_ids: HashMap<String, Option<String>>,
+    question_waiters: HashMap<String, oneshot::Sender<Value>>,
+    queued_messages: HashMap<SessionId, VecDeque<QueuedSessionMessage>>,
+    attention: HashMap<SessionId, SessionAttentionState>,
+}
+
+/// Coordinates async HITL permissions, human questions / decision gates, and
+/// mid-turn steering / follow-up queues.
+pub struct HitlBroker {
+    inner: Mutex<Inner>,
+    store: Arc<OrchestratorStateStore>,
+    policy: Arc<PolicyEnforcer>,
+    event_cb: Mutex<Option<EventCallback>>,
+    wake_cb: Mutex<Option<CoordinatorWakeCallback>>,
+}
+
+impl std::fmt::Debug for HitlBroker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HitlBroker").field("pending_permissions", &self.inner.lock().gate.pending_count()).finish()
+    }
+}
+
+impl HitlBroker {
+    /// Construct a broker backed by `store` and `policy`, restoring any pending
+    /// permission requests persisted before a daemon restart.
+    pub fn new(store: Arc<OrchestratorStateStore>, policy: Arc<PolicyEnforcer>) -> Result<Self> {
+        let mut gate = PermissionGate::new();
+        for pending in store.load_pending_permissions()? {
+            let _ = gate.restore_pending(pending);
+        }
+        Ok(Self {
+            inner: Mutex::new(Inner {
+                gate,
+                waiters: HashMap::new(),
+                task_ids: HashMap::new(),
+                question_waiters: HashMap::new(),
+                queued_messages: HashMap::new(),
+                attention: HashMap::new(),
+            }),
+            store,
+            policy,
+            event_cb: Mutex::new(None),
+            wake_cb: Mutex::new(None),
+        })
+    }
+
+    /// Register an optional callback invoked whenever a HITL event is emitted.
+    pub fn set_event_callback(&self, cb: EventCallback) {
+        *self.event_cb.lock() = Some(cb);
+    }
+
+    /// Register a push/wake callback invoked when a human question or escalation
+    /// is raised or resolved (so coordinators wake without polling).
+    pub fn set_coordinator_wake_callback(&self, cb: CoordinatorWakeCallback) {
+        *self.wake_cb.lock() = Some(cb);
+    }
+
+    fn emit_event(&self, session_id: &SessionId, kind: SwarmEventKind) {
+        if let Some(cb) = self.event_cb.lock().as_ref().cloned() {
+            cb(session_id, kind);
+        }
+    }
+
+    fn notify_coordinator(&self, run_id: &str, kind: &str, payload: Value) {
+        if let Some(cb) = self.wake_cb.lock().as_ref().cloned() {
+            cb(run_id, kind, payload);
+        }
+    }
+
+    /// Return current [`SessionAttentionState`] for `session_id`.
+    #[must_use]
+    pub fn attention_state(&self, session_id: &SessionId) -> SessionAttentionState {
+        self.inner.lock().attention.get(session_id).copied().unwrap_or(SessionAttentionState::Completed)
+    }
+
+    /// Update [`SessionAttentionState`] for `session_id`.
+    pub fn set_attention_state(&self, session_id: &SessionId, state: SessionAttentionState) {
+        self.inner.lock().attention.insert(session_id.clone(), state);
+    }
+
+    /// Register an async permission request and return `(PendingPermissionView, oneshot::Receiver)`.
+    ///
+    /// If the `(session_id, tool_name, command)` is already preapproved by a
+    /// prior `ForThisSession` or safe `Always` grant, immediately resolves with
+    /// `Ok(None)` so the caller does not block.
+    pub fn enqueue_permission(
+        &self,
+        session_id: &SessionId,
+        task_id: Option<String>,
+        tool_name: &str,
+        raw_input: &Value,
+        command: Option<String>,
+    ) -> Result<Option<(PendingPermissionView, oneshot::Receiver<PermissionResolution>)>> {
+        let digest = canonical_tool_input_digest(raw_input);
+        {
+            let inner = self.inner.lock();
+            if inner.gate.is_preapproved(session_id.as_str(), tool_name, command.as_deref()) {
+                return Ok(None);
+            }
+        }
+        let request_id = format!("perm_{}", Uuid::new_v4().simple());
+        let ui_nonce = Uuid::new_v4().simple().to_string();
+        let created_at_ms = now_ms();
+        let pending = PendingPermissionRequest {
+            request_id: request_id.clone(),
+            session_id: session_id.as_str().to_owned(),
+            tool_name: tool_name.to_owned(),
+            input_digest: digest.clone(),
+            command: command.clone(),
+            ui_nonce: ui_nonce.clone(),
+            created_at_ms,
+        };
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut inner = self.inner.lock();
+            inner.gate.register(pending.clone()).map_err(|e| SwarmError::InvalidRequest(e.to_string()))?;
+            inner.waiters.insert(request_id.clone(), tx);
+            inner.task_ids.insert(request_id.clone(), task_id.clone());
+            inner.attention.insert(session_id.clone(), SessionAttentionState::NeedsPermission);
+        }
+        self.store.insert_permission_request(task_id.as_deref(), &pending)?;
+        self.emit_event(
+            session_id,
+            SwarmEventKind::PermissionRequested {
+                request_id: request_id.clone(),
+                tool: tool_name.to_owned(),
+                input_digest: digest.clone(),
+                ui_nonce: ui_nonce.clone(),
+                command: command.clone(),
+            },
+        );
+        Ok(Some((
+            PendingPermissionView {
+                request_id,
+                session_id: session_id.as_str().to_owned(),
+                task_id,
+                tool_name: tool_name.to_owned(),
+                input_digest: digest,
+                command,
+                ui_nonce,
+                created_at_ms,
+            },
+            rx,
+        )))
+    }
+
+    /// List all pending permission requests (optionally filtered by `session_id`).
+    #[must_use]
+    pub fn list_pending_permissions(&self, session_id: Option<&str>) -> Vec<PendingPermissionView> {
+        let inner = self.inner.lock();
+        let items = match session_id {
+            Some(sid) => inner.gate.list_pending_for_session(sid),
+            None => inner.gate.list_pending(),
+        };
+        items
+            .into_iter()
+            .map(|r| {
+                let task_id = inner.task_ids.get(&r.request_id).cloned().flatten();
+                PendingPermissionView {
+                    request_id: r.request_id,
+                    session_id: r.session_id,
+                    task_id,
+                    tool_name: r.tool_name,
+                    input_digest: r.input_digest,
+                    command: r.command,
+                    ui_nonce: r.ui_nonce,
+                    created_at_ms: r.created_at_ms,
+                }
+            })
+            .collect()
+    }
+
+    /// Approve a pending permission request.
+    ///
+    /// Strictly enforces [`ApprovalActor::HumanUi`] with matching `ui_nonce` and
+    /// `input_digest`; coordinators and background agents are always rejected.
+    pub fn approve_permission(&self, approval: PermissionApproval) -> Result<PermissionGrant> {
+        let (grant, waiter, sid) = {
+            let mut inner = self.inner.lock();
+            let grant = inner.gate.approve(approval).map_err(|e| SwarmError::InvalidRequest(e.to_string()))?;
+            let waiter = inner.waiters.remove(&grant.request_id);
+            inner.task_ids.remove(&grant.request_id);
+            let sid = SessionId::new(grant.session_id.clone());
+            if inner.gate.list_pending_for_session(sid.as_str()).is_empty() {
+                inner.attention.insert(sid.clone(), SessionAttentionState::RunningTool);
+            }
+            (grant, waiter, sid)
+        };
+        self.store.resolve_permission_request(
+            &grant.request_id,
+            "approved",
+            &serde_json::to_value(&grant).unwrap_or(Value::Null),
+            now_ms(),
+        )?;
+        self.emit_event(
+            &sid,
+            SwarmEventKind::PermissionDecision {
+                tool: grant.tool_name.clone(),
+                decision: "allow_once".into(),
+                tool_call_id: Some(grant.request_id.clone()),
+            },
+        );
+        if let Some(tx) = waiter {
+            let _ = tx.send(PermissionResolution::Approved { grant: grant.clone() });
+        }
+        Ok(grant)
+    }
+
+    /// Deny a pending permission request.
+    ///
+    /// Allows [`ApprovalActor::HumanUi`] (with valid `ui_nonce`) OR
+    /// [`ApprovalActor::Coordinator`] (with non-empty `coordinator_id` and
+    /// non-empty `reason`). Background agents are always rejected.
+    pub fn deny_permission(&self, request_id: &str, actor: &ApprovalActor, reason: &str) -> Result<PermissionDenial> {
+        let (denial, waiter, sid) = {
+            let mut inner = self.inner.lock();
+            let denial = inner
+                .gate
+                .deny_with_reason(request_id, actor, reason)
+                .map_err(|e| SwarmError::InvalidRequest(e.to_string()))?;
+            let waiter = inner.waiters.remove(request_id);
+            inner.task_ids.remove(request_id);
+            let sid = SessionId::new(denial.session_id.clone());
+            if inner.gate.list_pending_for_session(sid.as_str()).is_empty() {
+                inner.attention.insert(sid.clone(), SessionAttentionState::Thinking);
+            }
+            (denial, waiter, sid)
+        };
+        self.store.resolve_permission_request(
+            &denial.request_id,
+            "denied",
+            &serde_json::to_value(&denial).unwrap_or(Value::Null),
+            now_ms(),
+        )?;
+        self.emit_event(
+            &sid,
+            SwarmEventKind::PermissionDecision {
+                tool: denial.tool_name.clone(),
+                decision: format!("denied: {}", denial.reason),
+                tool_call_id: Some(denial.request_id.clone()),
+            },
+        );
+        if let Some(tx) = waiter {
+            let _ = tx.send(PermissionResolution::Denied { denial: denial.clone() });
+        }
+        Ok(denial)
+    }
+
+    /// Create a durable human [`DecisionGateRecord`] / question and return
+    /// `(record, oneshot::Receiver<Value>)`.
+    pub fn ask_human(
+        &self,
+        run_id: Option<String>,
+        session_id: &SessionId,
+        kind: &str,
+        prompt: &str,
+        options: Vec<String>,
+    ) -> Result<(DecisionGateRecord, oneshot::Receiver<Value>)> {
+        if prompt.trim().is_empty() {
+            return Err(SwarmError::InvalidRequest("question prompt must not be empty".into()));
+        }
+        let gate_id = format!("gate_{}", Uuid::new_v4().simple());
+        let rec = DecisionGateRecord {
+            gate_id: gate_id.clone(),
+            run_id: run_id.clone(),
+            session_id: session_id.as_str().to_owned(),
+            kind: if kind.trim().is_empty() { "question".into() } else { kind.trim().to_owned() },
+            prompt: prompt.trim().to_owned(),
+            options: options.clone(),
+            status: "pending".into(),
+            answer: None,
+            actor: None,
+            created_at_ms: now_ms(),
+            resolved_at_ms: None,
+        };
+        self.store.upsert_decision_gate(&rec)?;
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut inner = self.inner.lock();
+            inner.question_waiters.insert(gate_id.clone(), tx);
+            inner.attention.insert(session_id.clone(), SessionAttentionState::WaitingForAnswer);
+        }
+        self.emit_event(
+            session_id,
+            SwarmEventKind::QuestionAsked { question_id: gate_id.clone(), prompt: rec.prompt.clone(), options },
+        );
+        if let Some(ref rid) = run_id {
+            self.notify_coordinator(rid, "question", json!({ "gate_id": gate_id, "session_id": session_id.as_str() }));
+        }
+        Ok((rec, rx))
+    }
+
+    /// Resolve an open [`DecisionGateRecord`] / question with `answer` and wake
+    /// any waiting agent or coordinator.
+    pub fn answer_question(&self, gate_id: &str, answer: Value, actor: &str) -> Result<DecisionGateRecord> {
+        let mut gate = self
+            .store
+            .get_decision_gate(gate_id)?
+            .ok_or_else(|| SwarmError::InvalidRequest(format!("unknown question/decision gate `{gate_id}`")))?;
+        if gate.status != "pending" {
+            return Err(SwarmError::InvalidRequest(format!("decision gate `{gate_id}` is already `{}`", gate.status)));
+        }
+        gate.status = "resolved".into();
+        gate.answer = Some(answer.clone());
+        gate.actor = Some(actor.trim().to_owned());
+        gate.resolved_at_ms = Some(now_ms());
+        self.store.upsert_decision_gate(&gate)?;
+
+        let sid = SessionId::new(gate.session_id.clone());
+        let waiter = {
+            let mut inner = self.inner.lock();
+            inner.attention.insert(sid.clone(), SessionAttentionState::Thinking);
+            inner.question_waiters.remove(gate_id)
+        };
+        if let Some(tx) = waiter {
+            let _ = tx.send(answer);
+        }
+        if let Some(ref rid) = gate.run_id {
+            self.notify_coordinator(
+                rid,
+                "question_answered",
+                json!({ "gate_id": gate.gate_id, "session_id": gate.session_id }),
+            );
+        }
+        Ok(gate)
+    }
+
+    /// List all open decision gates / questions.
+    pub fn list_open_questions(&self) -> Result<Vec<DecisionGateRecord>> {
+        self.store.list_open_decision_gates()
+    }
+
+    /// Queue a mid-turn steering message (`DeliverOnNextStep`) or follow-up card
+    /// (`DeliverWhenIdle`) for `session_id`.
+    pub fn enqueue_session_message(
+        &self,
+        session_id: &SessionId,
+        content: &str,
+        delivery: QueuedMessageDelivery,
+    ) -> Result<QueuedSessionMessage> {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Err(SwarmError::InvalidRequest("message content must not be empty".into()));
+        }
+        let msg = QueuedSessionMessage {
+            message_id: format!("msg_{}", Uuid::new_v4().simple()),
+            session_id: session_id.as_str().to_owned(),
+            content: trimmed.to_owned(),
+            delivery,
+            created_at_ms: now_ms(),
+            paused_on_failure: false,
+        };
+        {
+            let mut inner = self.inner.lock();
+            inner.queued_messages.entry(session_id.clone()).or_default().push_back(msg.clone());
+        }
+        let mode_label = match delivery {
+            QueuedMessageDelivery::DeliverOnNextStep => "deliver_on_next_step",
+            QueuedMessageDelivery::DeliverWhenIdle => "deliver_when_idle",
+        };
+        self.emit_event(
+            session_id,
+            SwarmEventKind::SessionSteered { message_id: msg.message_id.clone(), delivery_mode: mode_label.into() },
+        );
+        Ok(msg)
+    }
+
+    /// Pause all queued follow-ups for `session_id` after an active turn fails
+    /// (preventing blind submission of stale queued messages).
+    pub fn pause_queued_on_failure(&self, session_id: &SessionId) -> usize {
+        let mut inner = self.inner.lock();
+        let Some(q) = inner.queued_messages.get_mut(session_id) else {
+            return 0;
+        };
+        for m in q.iter_mut() {
+            m.paused_on_failure = true;
+        }
+        q.len()
+    }
+
+    /// Drain eligible queued steering / follow-up messages for `session_id`
+    /// respecting [`should_deliver_queued_message`] (messages NEVER satisfy a
+    /// pending permission prompt or human question).
+    pub fn drain_deliverable_messages(
+        &self,
+        session_id: &SessionId,
+        at_step_boundary: bool,
+    ) -> Vec<QueuedSessionMessage> {
+        let mut inner = self.inner.lock();
+        let state = inner.attention.get(session_id).copied().unwrap_or(SessionAttentionState::Completed);
+        let Some(q) = inner.queued_messages.get_mut(session_id) else {
+            return Vec::new();
+        };
+        let mut delivered = Vec::new();
+        let mut retained = VecDeque::with_capacity(q.len());
+        while let Some(msg) = q.pop_front() {
+            if !msg.paused_on_failure && should_deliver_queued_message(msg.delivery, state, at_step_boundary) {
+                delivered.push(msg);
+            } else {
+                retained.push_back(msg);
+            }
+        }
+        *q = retained;
+        delivered
+    }
+
+    /// List queued steering / follow-up messages for `session_id`.
+    #[must_use]
+    pub fn list_queued_messages(&self, session_id: &SessionId) -> Vec<QueuedSessionMessage> {
+        self.inner.lock().queued_messages.get(session_id).map(|q| q.iter().cloned().collect()).unwrap_or_default()
+    }
+
+    /// Build a [`PermissionHook`] adapter bound to this broker and an optional
+    /// task/tenant scope so ACP tool permission requests park on `PermissionGate`
+    /// inside `acp.rs`'s `spawn_blocking` handler.
+    #[must_use]
+    pub fn permission_hook(
+        self: &Arc<Self>,
+        task_id: Option<TaskId>,
+        tenant_id: Option<String>,
+        fallback_hook: Option<Arc<dyn PermissionHook>>,
+    ) -> Arc<dyn PermissionHook> {
+        Arc::new(HitlPermissionHook {
+            broker: Arc::clone(self),
+            task_id: task_id.map(|t| t.as_str().to_owned()),
+            tenant_id,
+            fallback_hook,
+        })
+    }
+}
+
+/// [`PermissionHook`] implementation bridging synchronous `decide()` (executed
+/// inside `tokio::task::spawn_blocking` by `acp.rs`) to [`HitlBroker`]'s
+/// `oneshot`-backed async [`PermissionGate`].
+#[derive(Debug)]
+struct HitlPermissionHook {
+    broker: Arc<HitlBroker>,
+    task_id: Option<String>,
+    tenant_id: Option<String>,
+    fallback_hook: Option<Arc<dyn PermissionHook>>,
+}
+
+fn pick_option(options: &[PermissionOption], kinds: &[&str]) -> Option<String> {
+    for kind in kinds {
+        if let Some(opt) = options.iter().find(|o| o.kind == *kind) {
+            return Some(opt.option_id.clone());
+        }
+    }
+    None
+}
+
+impl PermissionHook for HitlPermissionHook {
+    fn decide(&self, request: &PermissionRequest) -> Option<String> {
+        // Optional fast-path static policy (e.g. AllowReadOnlyAndMcpPolicy for safe reads).
+        if let Some(ref fb) = self.fallback_hook {
+            if let Some(opt_id) = fb.decide(request) {
+                if request.options.iter().any(|o| o.option_id == opt_id && o.kind == "allow_once") {
+                    return Some(opt_id);
+                }
+            }
+        }
+        let command = request
+            .raw
+            .get("command")
+            .and_then(Value::as_str)
+            .or_else(|| request.raw.get("rawInput").and_then(|v| v.get("command")).and_then(Value::as_str))
+            .map(str::to_owned);
+
+        // Cedar pre-flight check (explicitly forbidden targets fail closed immediately).
+        let is_shell = command.is_some();
+        if let Err(err) = self.broker.policy.check_tool_invocation(
+            request.session_id.as_str(),
+            self.tenant_id.as_deref(),
+            None,
+            &request.tool,
+            command.as_deref(),
+            is_shell,
+            false,
+            false,
+        ) {
+            tracing::warn!(session = %request.session_id, tool = %request.tool, %err, "Cedar denied tool before HITL");
+            return pick_option(&request.options, &["reject_once", "reject_always"]);
+        }
+
+        let enqueued = match self.broker.enqueue_permission(
+            &request.session_id,
+            self.task_id.clone(),
+            &request.tool,
+            &request.raw,
+            command,
+        ) {
+            Ok(Some((_, rx))) => rx,
+            Ok(None) => return pick_option(&request.options, &["allow_once", "reject_once"]),
+            Err(_) => return pick_option(&request.options, &["reject_once", "reject_always"]),
+        };
+
+        match enqueued.blocking_recv() {
+            Ok(PermissionResolution::Approved { .. }) => pick_option(&request.options, &["allow_once", "allow_always"]),
+            Ok(PermissionResolution::Denied { .. }) | Err(_) => {
+                pick_option(&request.options, &["reject_once", "reject_always"])
+            }
+        }
+    }
+
+    fn scope_to_session(
+        &self,
+        workdir: &std::path::Path,
+        allowed_read_roots: &[std::path::PathBuf],
+    ) -> Option<Arc<dyn PermissionHook>> {
+        let scoped_fb = self.fallback_hook.as_ref().and_then(|fb| fb.scope_to_session(workdir, allowed_read_roots));
+        Some(Arc::new(Self {
+            broker: Arc::clone(&self.broker),
+            task_id: self.task_id.clone(),
+            tenant_id: self.tenant_id.clone(),
+            fallback_hook: scoped_fb.or_else(|| self.fallback_hook.clone()),
+        }))
+    }
+}
+
+/// Helper to build a sequenced [`SwarmEvent`] (used by tests and broker hooks).
+#[must_use]
+pub fn stamped_hitl_event(task_id: &TaskId, session_id: &SessionId, seq: u64, kind: SwarmEventKind) -> SwarmEvent {
+    SwarmEvent { seq, task_id: task_id.clone(), session_id: Some(session_id.clone()), ts_ms: now_ms(), kind }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_swarm_core::PermissionScope;
+
+    #[tokio::test]
+    async fn human_ui_approves_and_coordinator_only_denies_with_reason_over_oneshot() {
+        let store = Arc::new(OrchestratorStateStore::open_in_memory().unwrap());
+        let policy = Arc::new(PolicyEnforcer::new(None, 4).unwrap());
+        let broker = Arc::new(HitlBroker::new(Arc::clone(&store), policy).unwrap());
+        let sid = SessionId::new("ses-hitl-1");
+
+        // 1. Enqueue permission; coordinator cannot approve, human with nonce can.
+        let (view, rx) = broker
+            .enqueue_permission(
+                &sid,
+                Some("tsk-1".into()),
+                "shell",
+                &json!({"cmd": "cargo test"}),
+                Some("cargo test".into()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(broker.list_pending_permissions(Some(sid.as_str())).len(), 1);
+        assert!(
+            broker
+                .approve_permission(PermissionApproval {
+                    request_id: view.request_id.clone(),
+                    actor: ApprovalActor::Coordinator { coordinator_id: "coord-1".into() },
+                    input_digest: view.input_digest.clone(),
+                    scope: PermissionScope::Once,
+                })
+                .is_err()
+        );
+        let grant = broker
+            .approve_permission(PermissionApproval {
+                request_id: view.request_id.clone(),
+                actor: ApprovalActor::HumanUi { ui_nonce: view.ui_nonce.clone() },
+                input_digest: view.input_digest.clone(),
+                scope: PermissionScope::Once,
+            })
+            .unwrap();
+        assert_eq!(grant.request_id, view.request_id);
+        assert!(matches!(rx.await.unwrap(), PermissionResolution::Approved { .. }));
+
+        // 2. Coordinator CAN deny with reason and wakes waiter.
+        let (view2, rx2) = broker
+            .enqueue_permission(
+                &sid,
+                Some("tsk-2".into()),
+                "shell",
+                &json!({"cmd": "rm -rf /tmp/x"}),
+                Some("rm -rf /tmp/x".into()),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            broker
+                .deny_permission(
+                    &view2.request_id,
+                    &ApprovalActor::Coordinator { coordinator_id: "coord-1".into() },
+                    ""
+                )
+                .is_err()
+        );
+        let denial = broker
+            .deny_permission(
+                &view2.request_id,
+                &ApprovalActor::Coordinator { coordinator_id: "coord-1".into() },
+                "use safe cleanup tool instead",
+            )
+            .unwrap();
+        assert_eq!(denial.actor_kind, "coordinator");
+        assert!(matches!(rx2.await.unwrap(), PermissionResolution::Denied { .. }));
+    }
+
+    #[tokio::test]
+    async fn queued_steering_never_bypasses_pending_permission_or_question() {
+        let store = Arc::new(OrchestratorStateStore::open_in_memory().unwrap());
+        let policy = Arc::new(PolicyEnforcer::new(None, 4).unwrap());
+        let broker = Arc::new(HitlBroker::new(store, policy).unwrap());
+        let sid = SessionId::new("ses-steer");
+
+        let (gate, rx) =
+            broker.ask_human(Some("run-1".into()), &sid, "question", "Proceed?", vec!["yes".into()]).unwrap();
+        broker.enqueue_session_message(&sid, "also run lint", QueuedMessageDelivery::DeliverOnNextStep).unwrap();
+        // While WaitingForAnswer, queued messages MUST NOT be delivered.
+        assert!(broker.drain_deliverable_messages(&sid, true).is_empty());
+
+        // Once human answers, queued steering becomes deliverable at the next step boundary.
+        broker.answer_question(&gate.gate_id, json!("yes"), "human_ui").unwrap();
+        assert_eq!(rx.await.unwrap(), json!("yes"));
+        let drained = broker.drain_deliverable_messages(&sid, true);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].content, "also run lint");
+    }
+}

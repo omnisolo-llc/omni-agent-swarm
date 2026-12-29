@@ -145,6 +145,22 @@ pub struct PermissionGrant {
     pub scope: PermissionScope,
 }
 
+/// Denial recorded when a human or coordinator rejects a pending permission request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionDenial {
+    pub request_id: String,
+    pub session_id: String,
+    pub tool_name: String,
+    pub input_digest: String,
+    /// Actor kind (`"human_ui"` or `"coordinator"`).
+    pub actor_kind: String,
+    /// Optional coordinator id when denied by a coordinator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_id: Option<String>,
+    /// Reason explaining the denial / worker redirection.
+    pub reason: String,
+}
+
 /// Fail-closed permission gate rejections.
 #[derive(Clone, Debug, PartialEq, Eq, Error, Serialize, Deserialize)]
 #[serde(tag = "error", rename_all = "snake_case")]
@@ -165,6 +181,8 @@ pub enum PermissionGateError {
     InvalidRequest(String),
     #[error("refused command pattern: {0}")]
     RefusedPattern(String),
+    #[error("coordinator denial requires a non-empty reason")]
+    EmptyDenialReason,
 }
 
 fn ct_eq(a: &str, b: &str) -> bool {
@@ -213,6 +231,28 @@ impl PermissionGate {
     #[must_use]
     pub fn pending(&self, request_id: &str) -> Option<&PendingPermissionRequest> {
         self.pending.get(request_id)
+    }
+
+    /// List all pending permission requests sorted by `(created_at_ms, request_id)`.
+    #[must_use]
+    pub fn list_pending(&self) -> Vec<PendingPermissionRequest> {
+        let mut out: Vec<PendingPermissionRequest> = self.pending.values().cloned().collect();
+        out.sort_by(|a, b| a.created_at_ms.cmp(&b.created_at_ms).then_with(|| a.request_id.cmp(&b.request_id)));
+        out
+    }
+
+    /// List pending permission requests for one session.
+    #[must_use]
+    pub fn list_pending_for_session(&self, session_id: &str) -> Vec<PendingPermissionRequest> {
+        self.list_pending().into_iter().filter(|r| r.session_id == session_id).collect()
+    }
+
+    /// Idempotently restore a persisted pending permission request on daemon startup.
+    pub fn restore_pending(&mut self, request: PendingPermissionRequest) -> Result<(), PermissionGateError> {
+        if self.pending.contains_key(&request.request_id) {
+            return Ok(());
+        }
+        self.register(request)
     }
 
     /// Number of pending requests.
@@ -284,6 +324,56 @@ impl PermissionGate {
     ) -> Result<PendingPermissionRequest, PermissionGateError> {
         self.authorize(request_id, actor)?;
         self.pending.remove(request_id).ok_or_else(|| PermissionGateError::UnknownRequest(request_id.to_owned()))
+    }
+
+    /// Deny a pending request with a reason.
+    ///
+    /// * [`ApprovalActor::HumanUi`] must present the matching `ui_nonce`.
+    /// * [`ApprovalActor::Coordinator`] may deny (never approve) with a non-empty
+    ///   `coordinator_id` and non-empty `reason` to redirect a worker safely.
+    /// * [`ApprovalActor::BackgroundAgent`] is always rejected.
+    pub fn deny_with_reason(
+        &mut self,
+        request_id: &str,
+        actor: &ApprovalActor,
+        reason: &str,
+    ) -> Result<PermissionDenial, PermissionGateError> {
+        let trimmed_reason = reason.trim();
+        let (actor_kind, coordinator_id) = match actor {
+            ApprovalActor::HumanUi { .. } => {
+                self.authorize(request_id, actor)?;
+                ("human_ui".to_owned(), None)
+            }
+            ApprovalActor::Coordinator { coordinator_id } => {
+                let cid = coordinator_id.trim();
+                if cid.is_empty() {
+                    return Err(PermissionGateError::InvalidRequest("coordinator_id is empty".into()));
+                }
+                if trimmed_reason.is_empty() {
+                    return Err(PermissionGateError::EmptyDenialReason);
+                }
+                if !self.pending.contains_key(request_id) {
+                    return Err(PermissionGateError::UnknownRequest(request_id.to_owned()));
+                }
+                ("coordinator".to_owned(), Some(cid.to_owned()))
+            }
+            ApprovalActor::BackgroundAgent { .. } => {
+                return Err(PermissionGateError::NonHumanActor);
+            }
+        };
+        let req = self
+            .pending
+            .remove(request_id)
+            .ok_or_else(|| PermissionGateError::UnknownRequest(request_id.to_owned()))?;
+        Ok(PermissionDenial {
+            request_id: req.request_id,
+            session_id: req.session_id,
+            tool_name: req.tool_name,
+            input_digest: req.input_digest,
+            actor_kind,
+            coordinator_id,
+            reason: if trimmed_reason.is_empty() { "denied by human".to_owned() } else { trimmed_reason.to_owned() },
+        })
     }
 
     /// Whether a future call is already covered by a session or pattern grant.

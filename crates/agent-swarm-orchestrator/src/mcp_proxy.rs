@@ -6,6 +6,7 @@
 //! URL (no auth headers) to the agent harness. When the owning session closes or
 //! its [`McpRouteGuard`] drops, the token is immediately invalidated.
 
+use crate::mcp_bridge::{BuiltinMcpToolHandler, SessionMcpScope};
 use agent_swarm_core::{Result, SessionId, SwarmError};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -38,15 +39,23 @@ struct RegisteredRoute {
     headers: BTreeMap<String, String>,
 }
 
+#[derive(Clone)]
+struct RegisteredBuiltinRoute {
+    scope: SessionMcpScope,
+    handler: Arc<dyn BuiltinMcpToolHandler>,
+}
+
 /// RAII guard revoking every loopback MCP route bound to one session on drop.
 pub struct McpRouteGuard {
     tokens: Vec<String>,
     routes: Arc<RwLock<HashMap<String, RegisteredRoute>>>,
+    builtin_tokens: Vec<String>,
+    builtin_routes: Arc<RwLock<HashMap<String, RegisteredBuiltinRoute>>>,
 }
 
 impl std::fmt::Debug for McpRouteGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("McpRouteGuard").field("route_count", &self.tokens.len()).finish()
+        f.debug_struct("McpRouteGuard").field("route_count", &(self.tokens.len() + self.builtin_tokens.len())).finish()
     }
 }
 
@@ -54,13 +63,13 @@ impl McpRouteGuard {
     /// Number of active session routes owned by this guard.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.tokens.len()
+        self.tokens.len() + self.builtin_tokens.len()
     }
 
     /// Returns `true` when no routes are owned by this guard.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.tokens.is_empty()
+        self.tokens.is_empty() && self.builtin_tokens.is_empty()
     }
 
     /// Ephemeral 32-hex route tokens bound to this session (for leak redaction).
@@ -68,30 +77,44 @@ impl McpRouteGuard {
     pub fn tokens(&self) -> &[String] {
         &self.tokens
     }
+
+    /// Merge another guard into this guard so both revoke together on drop.
+    pub fn merge(&mut self, mut other: McpRouteGuard) {
+        self.tokens.append(&mut other.tokens);
+        self.builtin_tokens.append(&mut other.builtin_tokens);
+    }
 }
 
 impl Drop for McpRouteGuard {
     fn drop(&mut self) {
-        if self.tokens.is_empty() {
-            return;
+        if !self.tokens.is_empty() {
+            let mut map = self.routes.write();
+            for token in &self.tokens {
+                map.remove(token);
+            }
         }
-        let mut map = self.routes.write();
-        for token in &self.tokens {
-            map.remove(token);
+        if !self.builtin_tokens.is_empty() {
+            let mut map = self.builtin_routes.write();
+            for token in &self.builtin_tokens {
+                map.remove(token);
+            }
         }
     }
 }
 
 struct HubState {
     routes: Arc<RwLock<HashMap<String, RegisteredRoute>>>,
+    builtin_routes: Arc<RwLock<HashMap<String, RegisteredBuiltinRoute>>>,
     client: reqwest::Client,
     policy: agent_swarm_sandbox::EgressPolicy,
 }
 
-/// Ephemeral loopback HTTP forwarder for authenticated HTTP MCP servers.
+/// Ephemeral loopback HTTP forwarder for authenticated HTTP MCP servers and
+/// per-session built-in swarm tool servers.
 pub struct McpProxyHub {
     addr: SocketAddr,
     routes: Arc<RwLock<HashMap<String, RegisteredRoute>>>,
+    builtin_routes: Arc<RwLock<HashMap<String, RegisteredBuiltinRoute>>>,
     task_abort: AbortHandle,
 }
 
@@ -99,7 +122,7 @@ impl std::fmt::Debug for McpProxyHub {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("McpProxyHub")
             .field("addr", &self.addr)
-            .field("active_routes", &self.routes.read().len())
+            .field("active_routes", &(self.routes.read().len() + self.builtin_routes.read().len()))
             .finish()
     }
 }
@@ -161,8 +184,15 @@ impl McpProxyHub {
             .build()
             .map_err(|e| SwarmError::Sandbox(format!("failed to build MCP proxy client: {e}")))?;
         let routes = Arc::new(RwLock::new(HashMap::new()));
-        let state = Arc::new(HubState { routes: Arc::clone(&routes), client, policy });
+        let builtin_routes = Arc::new(RwLock::new(HashMap::new()));
+        let state = Arc::new(HubState {
+            routes: Arc::clone(&routes),
+            builtin_routes: Arc::clone(&builtin_routes),
+            client,
+            policy,
+        });
         let app = Router::new()
+            .route("/mcp/builtin/{token}", any(handle_builtin_mcp_request))
             .route("/mcp/{token}", any(handle_mcp_request))
             .fallback(not_found_handler)
             .layer(DefaultBodyLimit::max(MAX_MCP_REQUEST_BYTES))
@@ -172,12 +202,13 @@ impl McpProxyHub {
             let _ = axum::serve(listener, app).await;
         });
 
-        Ok(Arc::new(Self { addr, routes, task_abort: task.abort_handle() }))
+        Ok(Arc::new(Self { addr, routes, builtin_routes, task_abort: task.abort_handle() }))
     }
 
     /// Immediately stop the proxy listener task and revoke all registered routes.
     pub fn shutdown(&self) {
         self.routes.write().clear();
+        self.builtin_routes.write().clear();
         self.task_abort.abort();
     }
 
@@ -190,7 +221,28 @@ impl McpProxyHub {
     /// Number of currently active routes (exposed for diagnostics and tests).
     #[must_use]
     pub fn active_route_count(&self) -> usize {
-        self.routes.read().len()
+        self.routes.read().len() + self.builtin_routes.read().len()
+    }
+
+    /// Register a per-session built-in loopback MCP JSON-RPC 2.0 endpoint
+    /// (`/mcp/builtin/{token}`) bound to `scope`. Revoked automatically on drop.
+    pub fn register_builtin_route(
+        &self,
+        scope: SessionMcpScope,
+        handler: Arc<dyn BuiltinMcpToolHandler>,
+    ) -> (String, McpRouteGuard) {
+        let token = Uuid::new_v4().simple().to_string();
+        let url = format!("http://{}/mcp/builtin/{token}", self.addr);
+        self.builtin_routes.write().insert(token.clone(), RegisteredBuiltinRoute { scope, handler });
+        (
+            url,
+            McpRouteGuard {
+                tokens: Vec::new(),
+                routes: Arc::clone(&self.routes),
+                builtin_tokens: vec![token],
+                builtin_routes: Arc::clone(&self.builtin_routes),
+            },
+        )
     }
 
     /// Register ephemeral loopback routes for a session.
@@ -248,8 +300,73 @@ impl McpProxyHub {
             }
         }
 
-        Ok((urls, McpRouteGuard { tokens, routes: Arc::clone(&self.routes) }))
+        Ok((
+            urls,
+            McpRouteGuard {
+                tokens,
+                routes: Arc::clone(&self.routes),
+                builtin_tokens: Vec::new(),
+                builtin_routes: Arc::clone(&self.builtin_routes),
+            },
+        ))
     }
+}
+
+fn is_valid_builtin_token(uri: &Uri, token: &str) -> bool {
+    let raw_path = uri.path();
+    let lower_path = raw_path.to_ascii_lowercase();
+    if raw_path.contains("..") || lower_path.contains("%2e") || lower_path.contains("%2f") || raw_path.contains('\\') {
+        return false;
+    }
+    let Some(suffix) = raw_path.strip_prefix("/mcp/builtin/") else {
+        return false;
+    };
+    suffix == token && token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+async fn handle_builtin_mcp_request(
+    State(state): State<Arc<HubState>>,
+    Path(token): Path<String>,
+    method: Method,
+    uri: Uri,
+    body: Body,
+) -> Response {
+    if !is_valid_builtin_token(&uri, &token) {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    let Some(route) = state.builtin_routes.read().get(&token).cloned() else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    if method != Method::POST {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], "method not allowed").into_response();
+    }
+    let raw = match to_bytes(body, MAX_MCP_REQUEST_BYTES).await {
+        Ok(b) => b,
+        Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds 2 MiB limit").into_response(),
+    };
+    let req_json: serde_json::Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            let err = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32700, "message": format!("parse error: {e}") }
+            });
+            return (
+                StatusCode::BAD_REQUEST,
+                [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                serde_json::to_vec(&err).unwrap_or_default(),
+            )
+                .into_response();
+        }
+    };
+    let reply = route.handler.handle_jsonrpc(&route.scope, req_json).await;
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+        serde_json::to_vec(&reply).unwrap_or_default(),
+    )
+        .into_response()
 }
 
 async fn not_found_handler() -> Response {
