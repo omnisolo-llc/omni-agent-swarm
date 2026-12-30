@@ -681,6 +681,7 @@ message SchedulerTickRequest {}
 message RecordProbeResultRequest {
   string plan_id = 1;
   string bucket_id = 2;
+  // Tagged JSON object, e.g. {"outcome":"quota_available"}.
   string evaluation = 3;
 }
 

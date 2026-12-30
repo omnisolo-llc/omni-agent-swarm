@@ -195,32 +195,17 @@ async fn serve_connection(mut stream: tokio::net::UnixStream, host: Arc<PtyHost>
                 }
             }
             ClientFrame::ResumeStream { epoch, pty_id, from_offset } => {
-                let mut epoch_rx = host.subscribe_epoch();
                 match host.resume_stream(epoch, pty_id, from_offset) {
                     Ok(mut reader) => {
                         const MAX_IPC_STREAM_CHUNK_BYTES: usize = 256 * 1024;
                         loop {
-                            let current = *epoch_rx.borrow();
-                            if current != epoch {
-                                let msg = PtyError::StaleControllerEpoch { expected: current, got: epoch }.to_string();
-                                let _ = send_server_frame(&mut stream, &ServerFrame::Error { message: msg }).await;
+                            let maybe_chunk = reader.next_chunk().await;
+                            if let Some(err) = reader.stale_controller() {
+                                let _ =
+                                    send_server_frame(&mut stream, &ServerFrame::Error { message: err.to_string() })
+                                        .await;
                                 return Ok(());
                             }
-                            let maybe_chunk = tokio::select! {
-                                biased;
-                                changed = epoch_rx.changed() => {
-                                    if changed.is_err() || *epoch_rx.borrow() != epoch {
-                                        let current = *epoch_rx.borrow();
-                                        let msg = PtyError::StaleControllerEpoch { expected: current, got: epoch }
-                                            .to_string();
-                                        let _ = send_server_frame(&mut stream, &ServerFrame::Error { message: msg })
-                                            .await;
-                                        return Ok(());
-                                    }
-                                    continue;
-                                }
-                                chunk = reader.next_chunk() => chunk,
-                            };
                             let Some(chunk) = maybe_chunk else {
                                 send_server_frame(&mut stream, &ServerFrame::StreamEof).await?;
                                 return Ok(());
@@ -231,6 +216,14 @@ async fn serve_connection(mut stream: tokio::net::UnixStream, host: Arc<PtyHost>
                                 let mut offset = chunk.start_offset;
                                 let mut first = true;
                                 for part in chunk.data.chunks(MAX_IPC_STREAM_CHUNK_BYTES) {
+                                    if let Some(err) = reader.stale_controller() {
+                                        let _ = send_server_frame(
+                                            &mut stream,
+                                            &ServerFrame::Error { message: err.to_string() },
+                                        )
+                                        .await;
+                                        return Ok(());
+                                    }
                                     let end = offset.saturating_add(part.len() as u64);
                                     let sub = StreamChunk {
                                         start_offset: offset,

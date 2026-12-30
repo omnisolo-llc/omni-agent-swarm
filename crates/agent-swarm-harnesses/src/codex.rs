@@ -507,6 +507,7 @@ pub(crate) struct ProcessExit {
 
 /// Execution context for [`run_jsonl_turn`].
 pub(crate) struct JsonlTurnContext<'a> {
+    pub(crate) attention: &'a crate::managed_attention::ManagedAttention,
     pub(crate) cancel: &'a CancellationToken,
     pub(crate) timeout_ms: u64,
     pub(crate) grace: Duration,
@@ -523,7 +524,7 @@ pub(crate) async fn run_jsonl_turn(
     ctx: JsonlTurnContext<'_>,
     mut on_event: impl FnMut(&Value) + Send,
 ) -> Result<ProcessExit> {
-    let (mut child, mut io) = ManagedChild::spawn(spec).await?;
+    let (mut child, mut io) = ManagedChild::spawn_with_attention(spec, Some(ctx.attention.clone())).await?;
     let mut stdin = io.stdin;
     struct AbortOnDrop(tokio::task::JoinHandle<()>);
     impl Drop for AbortOnDrop {
@@ -553,7 +554,10 @@ pub(crate) async fn run_jsonl_turn(
                 continue;
             }
             match serde_json::from_str::<Value>(trimmed) {
-                Ok(value) if value.is_object() => on_event(&value),
+                Ok(value) if value.is_object() => {
+                    ctx.attention.hook(&value);
+                    on_event(&value);
+                }
                 _ => {
                     let _ = ctx.events.send(SwarmEventKind::Log {
                         level: "debug".into(),
@@ -769,6 +773,7 @@ impl CodexTurn {
 }
 
 struct CodexSession {
+    attention: crate::managed_attention::ManagedAttention,
     cfg: CodexConfig,
     ctx: SessionContext,
     thread_id: Option<String>,
@@ -781,7 +786,15 @@ impl CodexSession {
     fn new(cfg: CodexConfig, ctx: SessionContext, thread_id: Option<String>) -> Self {
         let redactor = ctx.effective_redactor(Some(&cfg.env));
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
-        Self { cfg, ctx, thread_id, redactor, events, cancel: CancellationToken::new() }
+        Self {
+            attention: crate::managed_attention::ManagedAttention::default(),
+            cfg,
+            ctx,
+            thread_id,
+            redactor,
+            events,
+            cancel: CancellationToken::new(),
+        }
     }
 
     fn spec(&self) -> Result<ProcessSpec> {
@@ -802,6 +815,14 @@ impl CodexSession {
 
 #[async_trait]
 impl LiveSession for CodexSession {
+    fn subscribe_exit(&self) -> Option<tokio::sync::watch::Receiver<Option<agent_swarm_core::LivenessProof>>> {
+        Some(self.attention.exit.subscribe())
+    }
+
+    fn subscribe_attention(&self) -> Option<tokio::sync::watch::Receiver<Option<crate::AttentionUpdate>>> {
+        Some(self.attention.subscribe())
+    }
+
     fn session_id(&self) -> &SessionId {
         &self.ctx.session_id
     }
@@ -827,6 +848,7 @@ impl LiveSession for CodexSession {
             &spec,
             text.to_owned(),
             JsonlTurnContext {
+                attention: &self.attention,
                 cancel: &cancel,
                 timeout_ms: self.cfg.turn_timeout_ms,
                 grace: Duration::from_millis(self.cfg.cancel_grace_ms),
@@ -899,6 +921,36 @@ mod tests {
 
     fn ctx() -> SessionContext {
         SessionContext::new(SessionId::new("s"), "/work")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn jsonl_turn_observes_explicit_hooks_and_preserves_protocol_frames() {
+        let attention = crate::managed_attention::ManagedAttention::default();
+        let (events, _) = broadcast::channel(16);
+        let mut frames = Vec::new();
+        let hook = json!({"hook_event_name":"PreToolUse","requires_approval":true,"tool_name":"private"});
+        let ordinary = json!({"type":"Stop"});
+        let exit = run_jsonl_turn(
+            &ProcessSpec::new("/bin/cat"),
+            format!("{hook}\n{ordinary}\n"),
+            JsonlTurnContext {
+                attention: &attention,
+                cancel: &CancellationToken::new(),
+                timeout_ms: 3000,
+                grace: Duration::from_secs(1),
+                events: &events,
+                redactor: &LeakRedactor::default(),
+            },
+            |value| frames.push(value.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(exit.code, Some(0));
+        assert_eq!(frames, [hook, ordinary]);
+        let status = attention.subscribe().borrow().clone().unwrap();
+        assert_eq!(status.state, crate::SessionAttentionState::WaitingForApproval);
+        assert_eq!(status.detail, None);
     }
 
     #[test]

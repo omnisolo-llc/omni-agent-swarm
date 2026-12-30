@@ -588,6 +588,25 @@ export class SwarmClient {
     return this.requestJson("POST", "/v1/models/plan-workflow", { executor_count: executorCount }, opts);
   }
 
+  /** Replace live plan quota buckets and return utilization (admin only). */
+  updateBuckets(buckets: readonly Record<string, unknown>[], opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/models/buckets", { buckets }, opts);
+  }
+
+  /** Evaluate quota scheduling on the daemon clock (admin only). */
+  schedulerTick(opts: RequestOptions = {}): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/quota/scheduler/tick", {}, opts);
+  }
+
+  /** Record a tagged recovery probe evaluation (admin only). */
+  recordProbeResult(
+    planId: string, bucketId: string, evaluation: Record<string, unknown>, opts: RequestOptions = {},
+  ): Promise<Record<string, unknown>> {
+    return this.requestJson("POST", "/v1/quota/scheduler/probe-result", {
+      plan_id: planId, bucket_id: bucketId, evaluation,
+    }, opts);
+  }
+
   createRun(request: Record<string, unknown>, opts: RequestOptions = {}): Promise<Record<string, unknown>> {
     return this.requestJson("POST", "/v1/workflow/runs", request, opts);
   }

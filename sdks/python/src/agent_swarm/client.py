@@ -490,6 +490,23 @@ class AsyncSwarmClient:
         """Plan an Orchestrator Mode multi-stage pipeline."""
         return await self._request_json("POST", "/v1/models/plan-workflow", body={"executor_count": executor_count})
 
+    async def update_buckets(self, buckets: list[Mapping[str, Any]]) -> Dict[str, Any]:
+        """Replace live plan quota buckets and return utilization (admin only)."""
+        return await self._request_json("POST", "/v1/models/buckets", body={"buckets": buckets})
+
+    async def scheduler_tick(self) -> Dict[str, Any]:
+        """Evaluate quota scheduling on the daemon clock (admin only)."""
+        return await self._request_json("POST", "/v1/quota/scheduler/tick", body={})
+
+    async def record_probe_result(
+        self, plan_id: str, bucket_id: str, evaluation: Mapping[str, Any]
+    ) -> Dict[str, Any]:
+        """Record a tagged recovery probe evaluation (admin only)."""
+        return await self._request_json(
+            "POST", "/v1/quota/scheduler/probe-result",
+            body={"plan_id": plan_id, "bucket_id": bucket_id, "evaluation": evaluation},
+        )
+
     async def create_run(self, request: Mapping[str, Any]) -> Dict[str, Any]:
         """Create a durable multi-agent run."""
         return await self._request_json("POST", "/v1/workflow/runs", body=request)

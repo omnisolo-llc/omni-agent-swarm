@@ -248,14 +248,20 @@ impl AgentHarnessDriver for CustomCliDriver {
     async fn start_session(&self, ctx: SessionContext) -> Result<Box<dyn LiveSession>> {
         let redactor = ctx.effective_redactor(Some(&self.cfg.env));
         let (events, _) = broadcast::channel(256);
+        let attention = crate::managed_attention::ManagedAttention::default();
         let process = match &self.cfg.protocol {
             CustomProtocol::LineDelimited { .. } => {
                 let spec = self.base_spec(&ctx, self.cfg.args.clone())?;
-                Some(ManagedChild::spawn(&spec).await.map_err(|e| scrub_error(&redactor, e))?)
+                Some(
+                    ManagedChild::spawn_with_attention(&spec, Some(attention.clone()))
+                        .await
+                        .map_err(|e| scrub_error(&redactor, e))?,
+                )
             }
             CustomProtocol::OneShot => None,
         };
         Ok(Box::new(CustomSession {
+            attention,
             driver: self.clone(),
             ctx,
             redactor,
@@ -271,6 +277,7 @@ impl AgentHarnessDriver for CustomCliDriver {
 }
 
 struct CustomSession {
+    attention: crate::managed_attention::ManagedAttention,
     driver: CustomCliDriver,
     ctx: SessionContext,
     redactor: LeakRedactor,
@@ -369,7 +376,9 @@ impl CustomSession {
         }
         let args = self.driver.cfg.args.iter().map(|a| substitute(a, text, &self.ctx)).collect();
         let spec = self.driver.base_spec(&self.ctx, args)?;
-        let (mut child, mut io) = ManagedChild::spawn(&spec).await.map_err(|e| scrub_error(&self.redactor, e))?;
+        let (mut child, mut io) = ManagedChild::spawn_with_attention(&spec, Some(self.attention.clone()))
+            .await
+            .map_err(|e| scrub_error(&self.redactor, e))?;
         drop(io.stdin);
         let events = self.events.clone();
         let redactor = self.redactor.clone();
@@ -411,10 +420,10 @@ impl CustomSession {
             Ok(text) => {
                 let code = child.wait_timeout(Duration::from_secs(10)).await;
                 child.terminate(Duration::from_millis(100)).await;
+                let stderr = child.stderr_drained(Duration::from_secs(2)).await;
                 match code {
                     Some(0) => Ok(TurnOutcome { text, stop_reason: "end_turn".into(), ..Default::default() }),
                     other => {
-                        let stderr = child.stderr_drained(Duration::from_secs(2)).await;
                         let label = other.map_or_else(|| "signal/timeout".to_owned(), |c| c.to_string());
                         Err(scrub_error(
                             &self.redactor,
@@ -434,6 +443,14 @@ impl CustomSession {
 
 #[async_trait]
 impl LiveSession for CustomSession {
+    fn subscribe_exit(&self) -> Option<tokio::sync::watch::Receiver<Option<agent_swarm_core::LivenessProof>>> {
+        Some(self.attention.exit.subscribe())
+    }
+
+    fn subscribe_attention(&self) -> Option<tokio::sync::watch::Receiver<Option<crate::AttentionUpdate>>> {
+        Some(self.attention.subscribe())
+    }
+
     fn session_id(&self) -> &SessionId {
         &self.ctx.session_id
     }

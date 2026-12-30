@@ -196,14 +196,29 @@ impl DagRunner {
     /// Validate and atomically enqueue a [`TaskDag`] into SQLite, linking it to
     /// an optional `run_id`, and broadcast a `plan_submitted` event on `mesh:tasks`.
     pub fn submit_dag(&self, run_id: Option<&str>, dag: &TaskDag) -> Result<PlanProgress> {
+        self.submit_dag_for_tenant(run_id, dag, None)
+    }
+
+    /// Bind an ungrouped DAG to its caller or inherit the durable run's owner.
+    pub fn submit_dag_for_tenant(
+        &self,
+        run_id: Option<&str>,
+        dag: &TaskDag,
+        tenant_id: Option<&str>,
+    ) -> Result<PlanProgress> {
         let ts = now_ms() as i64;
-        self.queue.enqueue_plan(dag, ts).map_err(|e| SwarmError::InvalidRequest(e.to_string()))?;
-        if let Some(rid) = run_id {
-            if let Some(mut run) = self.store.get_run(rid)? {
-                run.plan_id = Some(dag.plan_id().to_owned());
-                run.updated_at_ms = now_ms();
-                self.store.upsert_run(&run)?;
-            }
+        let run = run_id.map(|id| self.get_run(id)).transpose()?.flatten();
+        if run_id.is_some() && run.as_ref().is_none_or(|r| tenant_id.is_some() && r.tenant_id.as_deref() != tenant_id) {
+            return Err(SwarmError::InvalidRequest("unknown workflow run".into()));
+        }
+        let owner = run.as_ref().and_then(|r| r.tenant_id.as_deref()).or(tenant_id);
+        self.queue
+            .enqueue_plan_in_scope(dag, ts, run_id, owner)
+            .map_err(|e| SwarmError::InvalidRequest(e.to_string()))?;
+        if let Some(mut run) = run {
+            run.plan_id = Some(dag.plan_id().to_owned());
+            run.updated_at_ms = now_ms();
+            self.store.upsert_run(&run)?;
         }
         let progress =
             self.queue.plan_progress(dag.plan_id()).map_err(|e| SwarmError::InvalidRequest(e.to_string()))?;
@@ -219,13 +234,25 @@ impl DagRunner {
 
     /// Claim the highest-priority ready workflow task (optionally filtered by `role`).
     pub fn claim_task(&self, agent_id: &str, role: Option<&str>, lease_ttl_ms: i64) -> Result<Option<ClaimedTask>> {
+        self.claim_task_in_scope(agent_id, role, lease_ttl_ms, None, None)
+    }
+
+    /// Apply the authenticated queue scope inside the SQLite claim transaction.
+    pub fn claim_task_in_scope(
+        &self,
+        agent_id: &str,
+        role: Option<&str>,
+        lease_ttl_ms: i64,
+        run_id: Option<&str>,
+        tenant_id: Option<&str>,
+    ) -> Result<Option<ClaimedTask>> {
         let ts = now_ms() as i64;
         let ttl = lease_ttl_ms.max(1_000);
-        let claimed = match role.map(str::trim).filter(|r| !r.is_empty()) {
-            Some(r) => self.queue.claim_next_ready_for_role(agent_id, r, ttl, ts),
-            None => self.queue.claim_next_ready(agent_id, ttl, ts),
-        }
-        .map_err(|e| SwarmError::InvalidRequest(e.to_string()))?;
+        let role = role.map(str::trim).filter(|r| !r.is_empty());
+        let claimed = self
+            .queue
+            .claim_in_scope(agent_id, role, ttl, ts, run_id, tenant_id)
+            .map_err(|e| SwarmError::InvalidRequest(e.to_string()))?;
         if let Some(ref task) = claimed {
             let _ = self.mesh.publish(MeshEvent::new(
                 MeshTopic::Tasks,

@@ -81,6 +81,11 @@ jobs:
           npm --prefix packages/trajectory-template run typecheck
           npm --prefix packages/trajectory-template test
           npm --prefix packages/trajectory-template run build
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Exercise both SDKs against the daemon
+        run: |
+          cargo build --locked -p agent-swarm-server --bin agent-swarmd
+          python scripts/check_sdk_clients.py target/debug/agent-swarmd
 
   security-leak-and-license-gate:
     name: security-leak-and-license-gate

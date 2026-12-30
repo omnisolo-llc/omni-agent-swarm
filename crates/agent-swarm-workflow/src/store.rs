@@ -212,6 +212,11 @@ CREATE TABLE IF NOT EXISTS workflow_plans (
     task_count INTEGER NOT NULL,
     created_at_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS workflow_plan_owners (
+    plan_id TEXT PRIMARY KEY REFERENCES workflow_plans(plan_id),
+    run_id TEXT,
+    tenant_id TEXT
+);
 CREATE TABLE IF NOT EXISTS workflow_tasks (
     task_id TEXT PRIMARY KEY,
     plan_id TEXT NOT NULL REFERENCES workflow_plans(plan_id),
@@ -248,6 +253,9 @@ const SELECT_CLAIMABLE: &str = "SELECT t.task_id FROM workflow_tasks t
     WHERE t.circuit_broken = 0
       AND t.lifecycle_phase <> 'stop_unknown'
       AND (?2 IS NULL OR t.required_role IS NULL OR t.required_role = ?2)
+      AND ((?3 IS NULL AND ?4 IS NULL) OR EXISTS (
+          SELECT 1 FROM workflow_plan_owners o WHERE o.plan_id = t.plan_id
+          AND (?3 IS NULL OR o.run_id = ?3) AND o.tenant_id IS ?4))
       AND ((t.status = 'pending' AND NOT EXISTS (
               SELECT 1 FROM json_each(t.dependencies_json) d
               JOIN workflow_tasks p ON p.task_id = d.value WHERE p.status <> 'completed'))
@@ -371,7 +379,16 @@ impl SqliteTaskQueueStore {
         Ok(out)
     }
 
-    fn claim(&self, agent_id: &str, role: Option<&str>, lease_ttl_ms: i64, now_ms: i64) -> Result<Option<ClaimedTask>> {
+    /// Restrict lease selection before changing the holder or incrementing the fence.
+    pub fn claim_in_scope(
+        &self,
+        agent_id: &str,
+        role: Option<&str>,
+        lease_ttl_ms: i64,
+        now_ms: i64,
+        run_id: Option<&str>,
+        tenant_id: Option<&str>,
+    ) -> Result<Option<ClaimedTask>> {
         if agent_id.trim().is_empty() || lease_ttl_ms <= 0 {
             return Err(WorkflowError::InvalidArgument("agent_id must be non-empty and lease_ttl_ms positive".into()));
         }
@@ -386,7 +403,8 @@ impl SqliteTaskQueueStore {
             if expired > 0 {
                 cascade_cancel(tx, now_ms)?;
             }
-            let id: Option<String> = tx.query_row(SELECT_CLAIMABLE, params![now_ms, role], |r| r.get(0)).optional()?;
+            let id: Option<String> =
+                tx.query_row(SELECT_CLAIMABLE, params![now_ms, role, run_id, tenant_id], |r| r.get(0)).optional()?;
             let Some(id) = id else { return Ok(None) };
             tx.execute(
                 "UPDATE workflow_tasks SET status = 'in_progress', assigned_agent_id = ?1, \
@@ -452,8 +470,25 @@ fn require_holder(
     }
 }
 
-impl TaskQueueStore for SqliteTaskQueueStore {
-    fn enqueue_plan(&self, dag: &TaskDag, now_ms: i64) -> Result<()> {
+impl SqliteTaskQueueStore {
+    /// Check immutable ownership recorded when enqueuing the task and its dependencies.
+    pub fn task_in_scope(&self, task_id: &str, run_id: Option<&str>, tenant_id: Option<&str>) -> Result<bool> {
+        Ok(self.conn.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM workflow_tasks t JOIN workflow_plan_owners o USING(plan_id) \
+             WHERE t.task_id = ?1 AND (?2 IS NULL OR o.run_id = ?2) AND o.tenant_id IS ?3)",
+            params![task_id, run_id, tenant_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Persist authenticated ownership and all tasks in a single transaction.
+    pub fn enqueue_plan_in_scope(
+        &self,
+        dag: &TaskDag,
+        now_ms: i64,
+        run_id: Option<&str>,
+        tenant_id: Option<&str>,
+    ) -> Result<()> {
         dag.validate()?;
         let max_attempts = self.default_max_attempts;
         self.write(|tx| {
@@ -469,6 +504,10 @@ impl TaskQueueStore for SqliteTaskQueueStore {
             tx.execute(
                 "INSERT INTO workflow_plans (plan_id, task_count, created_at_ms) VALUES (?1, ?2, ?3)",
                 params![plan_id, dag.len() as i64, now_ms],
+            )?;
+            tx.execute(
+                "INSERT INTO workflow_plan_owners (plan_id, run_id, tenant_id) VALUES (?1, ?2, ?3)",
+                params![plan_id, run_id, tenant_id],
             )?;
             // Authoring order doubles as the deterministic tie-break between equal priorities.
             for t in dag.tasks() {
@@ -504,9 +543,15 @@ impl TaskQueueStore for SqliteTaskQueueStore {
             Ok(())
         })
     }
+}
+
+impl TaskQueueStore for SqliteTaskQueueStore {
+    fn enqueue_plan(&self, dag: &TaskDag, now_ms: i64) -> Result<()> {
+        self.enqueue_plan_in_scope(dag, now_ms, None, None)
+    }
 
     fn claim_next_ready(&self, agent_id: &str, lease_ttl_ms: i64, now_ms: i64) -> Result<Option<ClaimedTask>> {
-        self.claim(agent_id, None, lease_ttl_ms, now_ms)
+        self.claim_in_scope(agent_id, None, lease_ttl_ms, now_ms, None, None)
     }
 
     fn claim_next_ready_for_role(
@@ -516,7 +561,7 @@ impl TaskQueueStore for SqliteTaskQueueStore {
         lease_ttl_ms: i64,
         now_ms: i64,
     ) -> Result<Option<ClaimedTask>> {
-        self.claim(agent_id, Some(role), lease_ttl_ms, now_ms)
+        self.claim_in_scope(agent_id, Some(role), lease_ttl_ms, now_ms, None, None)
     }
 
     fn heartbeat_lease(

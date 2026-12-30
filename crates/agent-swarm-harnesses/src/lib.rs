@@ -22,6 +22,7 @@ pub mod driver;
 pub mod framing;
 pub mod goose;
 pub mod hibernation;
+mod managed_attention;
 pub mod observability;
 pub mod opencode;
 pub mod permission_gate_hook;

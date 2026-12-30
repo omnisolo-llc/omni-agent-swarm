@@ -328,7 +328,7 @@ pub(crate) async fn rpc_scheduler_tick(State(state): State<ServerState>, body: B
 
 pub(crate) async fn rpc_record_probe_result(State(state): State<ServerState>, body: Bytes) -> NegResult<Response> {
     let req: pb::RecordProbeResultRequest = decode_pb(&state, &body, WireFormat::Protobuf, "RecordProbeResultRequest")?;
-    let evaluation: ProbeEvaluation = serde_json::from_value(json!(req.evaluation))
+    let evaluation: ProbeEvaluation = serde_json::from_str(&req.evaluation)
         .map_err(|e| invalid_req(WireFormat::Protobuf, format!("invalid evaluation: {e}")))?;
     let ts = now_ms();
     let actions =
@@ -412,7 +412,7 @@ pub(crate) async fn submit_dag(
     let progress = state
         .orchestrator
         .dag_runner()
-        .submit_dag(run_id.as_deref(), &dag)
+        .submit_dag_for_tenant(run_id.as_deref(), &dag, caller.tenant())
         .map_err(|e| NegotiatedError(fmt, api_err_from_swarm(&state.orchestrator, e)))?;
     let pb_prog = pb::PlanProgress {
         plan_id: progress.plan_id.clone(),
@@ -455,7 +455,7 @@ pub(crate) async fn claim_task(
     let claimed = state
         .orchestrator
         .dag_runner()
-        .claim_task(&agent_id, role.as_deref(), ttl)
+        .claim_task_in_scope(&agent_id, role.as_deref(), ttl, None, caller.tenant())
         .map_err(|e| NegotiatedError(fmt, api_err_from_swarm(&state.orchestrator, e)))?;
     let pb_resp = pb::ClaimTaskResponse { task: claimed.as_ref().map(wf_task_to_pb) };
     Ok(respond_pb_or_json(fmt, StatusCode::OK, &pb_resp, &json!({ "task": claimed })))
@@ -517,6 +517,14 @@ pub(crate) async fn update_workflow_task(
     };
     ensure_agent_identity(fmt, &agent_id, &caller, "agent_id")?;
     let runner = state.orchestrator.dag_runner();
+    if let Some(tenant) = caller.tenant()
+        && !runner
+            .queue_store()
+            .task_in_scope(&task_id, run_id.as_deref(), Some(tenant))
+            .map_err(|_| invalid_req(fmt, "cannot verify workflow ownership"))?
+    {
+        return Err(forbidden_req(fmt, "task outside the authenticated workflow scope"));
+    }
     let rec = match action.as_str() {
         "complete" => runner.complete_task(run_id.as_deref(), &task_id, &agent_id, attempt, &result_val),
         "fail" => runner.fail_task(run_id.as_deref(), &task_id, &agent_id, attempt, &error_text, retryable),
