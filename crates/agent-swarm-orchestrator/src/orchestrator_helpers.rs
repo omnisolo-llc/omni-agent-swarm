@@ -1,13 +1,47 @@
 //! Extracted pure routing, fencing, capsule budgeting, and RAII lease guards
 //! shared by [`crate::SwarmOrchestrator`].
 
+use crate::hitl_broker::QueuedSessionMessage;
 use crate::router::RouteDecision;
 use agent_swarm_core::{
-    FenceToken, IsolationMode, SessionCapsule, SessionId, SlotId, SwarmError, TaskRequest, WorkspaceIsolation, now_ms,
+    FenceToken, IsolationMode, QueuedMessageDelivery, SessionCapsule, SessionId, SlotId, SwarmError, TaskRequest,
+    WorkspaceIsolation, now_ms,
 };
 use agent_swarm_quota::{AuthPool, QuotaFrame, QuotaFrameParser, Reservation, SlotLease, UsageLedger};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Prepend any drained operator steering / follow-up messages ahead of `prompt`.
+///
+/// Returns `Cow::Borrowed(prompt)` without allocating when `queued` is empty.
+pub(crate) fn compose_prompt_with_queued_messages<'a>(
+    prompt: &'a str,
+    queued: &[QueuedSessionMessage],
+) -> Cow<'a, str> {
+    let non_empty: Vec<&QueuedSessionMessage> = queued.iter().filter(|m| !m.content.trim().is_empty()).collect();
+    if non_empty.is_empty() {
+        return Cow::Borrowed(prompt);
+    }
+    let mut out = String::new();
+    for msg in non_empty {
+        let header = match msg.delivery {
+            QueuedMessageDelivery::DeliverOnNextStep => "[Operator Steering]",
+            QueuedMessageDelivery::DeliverWhenIdle => "[Queued Follow-Up]",
+        };
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(header);
+        out.push('\n');
+        out.push_str(msg.content.trim());
+    }
+    if !prompt.trim().is_empty() {
+        out.push_str("\n\n");
+        out.push_str(prompt);
+    }
+    Cow::Owned(out)
+}
 
 /// Build the failover routing decision used when a reused session's credential is unavailable.
 pub(crate) fn build_failover_route_decision(
