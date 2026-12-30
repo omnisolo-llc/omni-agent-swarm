@@ -4,14 +4,14 @@ use crate::burst::{BurstDecision, BurstDispatchOutcome, ElasticBurstController, 
 use crate::concurrency::AdaptiveConcurrencyLimiter;
 use crate::config::OrchestratorConfig;
 use crate::dag_runner::DagRunner;
-use crate::hitl_broker::HitlBroker;
+use crate::hitl_broker::{HitlBroker, QueuedSessionMessage};
 use crate::lifecycle::{RecoveryGuardContext, check_recovery_guards};
 use crate::mcp_bridge::{BUILTIN_SWARM_MCP_NAME, SessionMcpScope, SwarmMcpBridge};
 use crate::mcp_proxy::{McpProxyHub, McpRouteGuard};
 use crate::orchestrator_helpers::{
-    AuthLeaseGuard, BudgetReservationGuard, InFlightCreateGuard, build_failover_route_decision,
-    compose_prompt_with_queued_messages, dns_safe_sandbox_id, insert_bounded_entry, is_fallback_eligible_error,
-    quota_frame, record_retired_fence_map, truncate_capsule_to_budget,
+    AuthLeaseGuard, BudgetReservationGuard, InFlightCreateGuard, apply_queued_messages_to_request,
+    build_failover_route_decision, compose_prompt_with_queued_messages, dns_safe_sandbox_id, insert_bounded_entry,
+    is_fallback_eligible_error, quota_frame, record_retired_fence_map, truncate_capsule_to_budget,
 };
 use crate::policy_enforcer::PolicyEnforcer;
 use crate::queue::PriorityQueue;
@@ -1438,6 +1438,7 @@ impl SwarmOrchestrator {
                             deadline,
                             timeout_ms,
                             Some((auth_slot_id.clone(), "bound credential slot cooling down".into())),
+                            Vec::new(),
                         )
                         .await;
                 }
@@ -1471,9 +1472,9 @@ impl SwarmOrchestrator {
         if let Some(e) = self.state.lock().sessions.get_mut(session_id) {
             e.active_task_id = Some(req.task_id.clone());
         }
-        let queued = self.hitl_broker.drain_deliverable_messages(session_id, true);
+        let queued = self.hitl_broker.drain_messages_for_new_turn(session_id);
         let effective_prompt = compose_prompt_with_queued_messages(&req.prompt, &queued);
-        self.hitl_broker.set_attention_state(session_id, SessionAttentionState::Thinking);
+        self.hitl_broker.set_attention_state_if_unblocked(session_id, SessionAttentionState::Thinking);
         slot_guard.mark_in_turn();
         let outcome = self.run_turn(record, &sup, &effective_prompt, deadline, timeout_ms).await;
         if let Some(e) = self.state.lock().sessions.get_mut(session_id) {
@@ -1484,9 +1485,7 @@ impl SwarmOrchestrator {
             Ok(turn) => {
                 reservation.commit(&turn.usage);
                 let _ = self.session_coordinator.settle_and_end_dispatch(&dispatch_id, DispatchOutcome::Succeeded);
-                if !self.hitl_broker.has_pending_permissions(session_id) {
-                    self.hitl_broker.set_attention_state(session_id, SessionAttentionState::Completed);
-                }
+                self.hitl_broker.set_attention_state_if_unblocked(session_id, SessionAttentionState::Completed);
                 self.store_capsule(&sup, fence, req.tenant_id.as_deref()).await;
                 {
                     let mut st = self.state.lock();
@@ -1507,12 +1506,6 @@ impl SwarmOrchestrator {
             }
             Err(err) => {
                 reservation.release_now();
-                let _ = self.hitl_broker.pause_queued_on_failure(session_id);
-                if !self.hitl_broker.has_pending_permissions(session_id)
-                    && !self.hitl_broker.has_open_questions(session_id)
-                {
-                    self.hitl_broker.set_attention_state(session_id, SessionAttentionState::Errored);
-                }
                 if matches!(&err, SwarmError::Timeout(_)) {
                     let _ = self
                         .session_coordinator
@@ -1527,13 +1520,15 @@ impl SwarmOrchestrator {
                 }
                 let frame = auth_slot.as_ref().and_then(|_| quota_frame(&err));
                 if let (Some(slot), Some(frame)) = (auth_slot.as_ref(), frame) {
-                    // Credential exhausted mid-session: carry context into a fresh
-                    // session on the next credential slot via a capsule while holding
-                    // `pending_session_spawns`.
+                    // Credential exhausted mid-session: carry context and any
+                    // drained steering messages into a fresh session on the next
+                    // credential slot via a capsule while holding `pending_session_spawns`.
                     self.auth_pool.mark_exhausted(slot, &frame, now_ms());
                     if let Err(refusal) =
                         self.verify_recovery_guards(session_id, slot, is_arena, await_perm, await_q, record)
                     {
+                        let _ = self.hitl_broker.pause_queued_on_failure(session_id);
+                        self.hitl_broker.set_attention_state_if_unblocked(session_id, SessionAttentionState::Errored);
                         if !sup.is_alive() {
                             slot_guard.discard_active().await;
                         } else {
@@ -1555,9 +1550,12 @@ impl SwarmOrchestrator {
                             deadline,
                             timeout_ms,
                             Some((slot.clone(), frame.reason)),
+                            queued,
                         )
                         .await;
                 }
+                let _ = self.hitl_broker.pause_queued_on_failure(session_id);
+                self.hitl_broker.set_attention_state_if_unblocked(session_id, SessionAttentionState::Errored);
                 if !sup.is_alive() {
                     slot_guard.discard_active().await;
                 } else {
@@ -1578,10 +1576,10 @@ impl SwarmOrchestrator {
         deadline: Instant,
         timeout_ms: u64,
     ) -> Result<TaskResult> {
-        self.run_fresh_inner(req, record, decision, deadline, timeout_ms, None).await
+        self.run_fresh_inner(req, record, decision, deadline, timeout_ms, None, Vec::new()).await
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn run_fresh_inner(
         &self,
         req: &TaskRequest,
@@ -1590,6 +1588,7 @@ impl SwarmOrchestrator {
         deadline: Instant,
         timeout_ms: u64,
         mut exhausted_from: Option<(String, String)>,
+        carried_queued: Vec<QueuedSessionMessage>,
     ) -> Result<TaskResult> {
         let (session_id, reuse_warm, workspace_mode, mut import, dedicated, shared, teardown, min_tier) = match decision
         {
@@ -1622,6 +1621,9 @@ impl SwarmOrchestrator {
             req.workspace.clone()
         };
         let workspace: WorkspaceKey = (workspace_mode, effective_workspace);
+        let mut queued_messages = carried_queued;
+        queued_messages.extend(self.hitl_broker.drain_messages_for_new_turn(&session_id));
+        let (effective_req, effective_prompt) = apply_queued_messages_to_request(req, &queued_messages);
         let mut last_err: Option<SwarmError> = None;
         let mut previous: Option<HarnessKind> = None;
 
@@ -1790,7 +1792,7 @@ impl SwarmOrchestrator {
                         &slot_id,
                         &session_id,
                         fence,
-                        req,
+                        &effective_req,
                         auth_lease.as_ref(),
                         import.as_ref(),
                         session_handle_override.as_ref(),
@@ -1888,7 +1890,7 @@ impl SwarmOrchestrator {
                     fence,
                     spawn_depth,
                 });
-                self.hitl_broker.set_attention_state(&session_id, SessionAttentionState::Thinking);
+                self.hitl_broker.set_attention_state_if_unblocked(&session_id, SessionAttentionState::Thinking);
                 let cp_coord = Arc::clone(&self.session_coordinator);
                 let cp_worktree_path = self
                     .worktree_provisioner
@@ -1932,7 +1934,7 @@ impl SwarmOrchestrator {
                 }
 
                 slot_guard.mark_in_turn();
-                let outcome = self.run_turn(record, &sup, &req.prompt, deadline, timeout_ms).await;
+                let outcome = self.run_turn(record, &sup, &effective_prompt, deadline, timeout_ms).await;
                 if let Some(e) = self.state.lock().sessions.get_mut(&session_id) {
                     e.active_task_id = None;
                 }
@@ -1941,9 +1943,8 @@ impl SwarmOrchestrator {
                         reservation.commit(&turn.usage);
                         let _ =
                             self.session_coordinator.settle_and_end_dispatch(&dispatch_id, DispatchOutcome::Succeeded);
-                        if !self.hitl_broker.has_pending_permissions(&session_id) {
-                            self.hitl_broker.set_attention_state(&session_id, SessionAttentionState::Completed);
-                        }
+                        self.hitl_broker
+                            .set_attention_state_if_unblocked(&session_id, SessionAttentionState::Completed);
                         let auth = auth_lease.release_and_take_slot_id();
                         self.store_capsule(&sup, fence, req.tenant_id.as_deref()).await;
                         let _ = cp_save.await;
@@ -1977,12 +1978,6 @@ impl SwarmOrchestrator {
                     }
                     Err(err) => {
                         reservation.release_now();
-                        let _ = self.hitl_broker.pause_queued_on_failure(&session_id);
-                        if !self.hitl_broker.has_pending_permissions(&session_id)
-                            && !self.hitl_broker.has_open_questions(&session_id)
-                        {
-                            self.hitl_broker.set_attention_state(&session_id, SessionAttentionState::Errored);
-                        }
                         if matches!(&err, SwarmError::Timeout(_)) {
                             let _ = self.session_coordinator.mark_stop_unknown(
                                 &dispatch_id,
@@ -2023,11 +2018,15 @@ impl SwarmOrchestrator {
                             last_err = Some(err);
                             break;
                         }
+                        let _ = self.hitl_broker.pause_queued_on_failure(&session_id);
+                        self.hitl_broker.set_attention_state_if_unblocked(&session_id, SessionAttentionState::Errored);
                         return Err(err);
                     }
                 }
             }
         }
+        let _ = self.hitl_broker.pause_queued_on_failure(&session_id);
+        self.hitl_broker.set_attention_state_if_unblocked(&session_id, SessionAttentionState::Errored);
         Err(last_err.unwrap_or_else(|| SwarmError::NoCapacity("no eligible harness".into())))
     }
 

@@ -14,7 +14,7 @@
 
 use agent_swarm_client::{AgentSwarmClient, AiCallRequest, SwarmClientConfig};
 use agent_swarm_core::{
-    FenceToken, HarnessKind, PayerMode, SessionId, SessionPolicy, TaskId, TaskRequest, TrajectoryDocument,
+    FenceToken, HarnessKind, OnMissing, PayerMode, SessionId, SessionPolicy, TaskId, TaskRequest, TrajectoryDocument,
 };
 use agent_swarm_harnesses::{DirectApiConfig, DirectApiWireApi};
 use agent_swarm_orchestrator::{OrchestratorStateStore, SessionMcpScope, SwarmOrchestrator};
@@ -42,15 +42,9 @@ fn enabled() -> bool {
 }
 
 fn non_empty_env(keys: &[&str]) -> Option<(String, String)> {
-    for &key in keys {
-        if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some((key.to_owned(), trimmed.to_owned()));
-            }
-        }
-    }
-    None
+    keys.iter().find_map(|&k| {
+        std::env::var(k).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()).map(|v| (k.to_owned(), v))
+    })
 }
 
 struct LiveApiEnv {
@@ -76,22 +70,17 @@ impl LiveApiEnv {
             .map(|(_, v)| v)
             .unwrap_or_else(|| "gpt-4o-mini".to_owned());
         let wire_api = non_empty_env(&["DIRECT_API_WIRE_API", "OPENAI_WIRE_API"])
-            .and_then(|(_, v)| match v.to_ascii_lowercase().as_str() {
-                "auto" => Some(DirectApiWireApi::Auto),
-                "responses" | "response" => Some(DirectApiWireApi::Responses),
-                "chat" | "chat_completions" | "chat-completions" | "completions" => {
-                    Some(DirectApiWireApi::ChatCompletions)
-                }
-                _ => None,
+            .map(|(k, v)| match v.to_ascii_lowercase().as_str() {
+                "auto" => DirectApiWireApi::Auto,
+                "responses" | "response" => DirectApiWireApi::Responses,
+                "chat" | "chat_completions" | "chat-completions" | "completions" => DirectApiWireApi::ChatCompletions,
+                other => panic!("invalid {k}={other:?}: expected auto | responses | chat_completions"),
             })
             .unwrap_or(DirectApiWireApi::Auto);
         Self { api_key_env_var, base_url, responses_url, chat_url, model, wire_api }
     }
 
     fn daemon_config(&self, state_dir: &Path) -> DaemonConfig {
-        let mut env_from = BTreeMap::new();
-        env_from.insert("OPENAI_API_KEY".into(), self.api_key_env_var.clone());
-
         DaemonConfig {
             state_dir: Some(state_dir.to_path_buf()),
             harnesses: vec![HarnessEntry::DirectApi(Box::new(DirectApiConfig {
@@ -108,7 +97,7 @@ impl LiveApiEnv {
                 provider: "direct_api".into(),
                 account: "live-e2e-account".into(),
                 payer: PayerMode::ManagedApi,
-                env_from,
+                env_from: BTreeMap::from([("OPENAI_API_KEY".into(), self.api_key_env_var.clone())]),
                 env: BTreeMap::new(),
                 weight: 1,
             }],
@@ -127,18 +116,13 @@ impl LiveApiEnv {
 
 async fn spawn_live_server(cfg: &DaemonConfig) -> (String, Arc<SwarmOrchestrator>, tokio::task::JoinHandle<()>) {
     let orch = cfg.build().await.expect("failed to build live SwarmOrchestrator");
-    let mut tenant_tokens = HashMap::new();
-    tenant_tokens.insert(TENANT_TOKEN.into(), TENANT_ID.into());
-    let mut agent_tokens = HashMap::new();
-    agent_tokens.insert(AGENT_TOKEN.into(), WORKER_AGENT_ID.into());
-
     let app = router_with_options(
         AppState { orchestrator: Arc::clone(&orch), token: Some(Arc::from(DATAPLANE_TOKEN)) },
         RouterOptions {
             admin_token: Some(Arc::from(ADMIN_TOKEN)),
             human_ui_token: Some(Arc::from(HUMAN_UI_TOKEN)),
-            tenant_tokens,
-            agent_tokens,
+            tenant_tokens: HashMap::from([(TENANT_TOKEN.into(), TENANT_ID.into())]),
+            agent_tokens: HashMap::from([(AGENT_TOKEN.into(), WORKER_AGENT_ID.into())]),
             require_explicit_admin_token: true,
             ..RouterOptions::default()
         },
@@ -164,17 +148,90 @@ fn make_client(base_url: &str, bearer_token: &str) -> AgentSwarmClient {
 async fn mcp_call(http: &reqwest::Client, url: &str, id: u64, method: &str, params: Value) -> Value {
     let resp = http
         .post(url)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        }))
+        .json(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
         .send()
         .await
         .expect("send MCP JSON-RPC request");
     assert!(resp.status().is_success(), "MCP HTTP status {}", resp.status());
     resp.json::<Value>().await.expect("decode MCP JSON-RPC response")
+}
+
+async fn mcp_tool(http: &reqwest::Client, url: &str, id: u64, name: &str, arguments: Value) -> Value {
+    let out = mcp_call(http, url, id, "tools/call", json!({ "name": name, "arguments": arguments })).await;
+    assert!(out["error"].is_null(), "MCP `{name}` error: {out}");
+    out["result"]["structuredContent"].clone()
+}
+
+#[derive(Default)]
+struct UsageTally {
+    tasks: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
+impl UsageTally {
+    fn record(&mut self, input: u64, output: u64) {
+        self.tasks += 1;
+        self.input_tokens += input;
+        self.output_tokens += output;
+    }
+}
+
+fn live_task_req(model: &str, run_id: &str, prompt: String, policy: SessionPolicy) -> TaskRequest {
+    let mut task = TaskRequest::new(HarnessKind::DirectApi, prompt).with_tenant(TENANT_ID).with_policy(policy);
+    task.model = Some(model.to_owned());
+    task.payer = PayerMode::ManagedApi;
+    task.timeout_ms = Some(90_000);
+    task.metadata.insert("run_id".into(), run_id.into());
+    task
+}
+
+fn live_ai_req(model: &str, run_id: &str, system: &str, prompt: &str) -> AiCallRequest {
+    let mut req = AiCallRequest::new(prompt)
+        .with_system_prompt(system)
+        .with_model(model.to_owned())
+        .with_harness_order(vec![HarnessKind::DirectApi])
+        .with_timeout(Duration::from_secs(90))
+        .with_metadata("run_id", run_id);
+    req.tenant_id = Some(TENANT_ID.into());
+    req.payer = PayerMode::ManagedApi;
+    req
+}
+
+fn assert_orch_ledger(orch: &SwarmOrchestrator, tasks: u64, input_tokens: u64, output_tokens: u64) {
+    let scope =
+        orch.quota_status().ledger.into_iter().find(|s| s.scope.tenant == TENANT_ID).expect("tenant UsageLedger scope");
+    assert_eq!((scope.tasks, scope.input_tokens, scope.output_tokens), (tasks, input_tokens, output_tokens));
+}
+
+async fn get_admin_json<T: serde::de::DeserializeOwned>(http: &reqwest::Client, url: String) -> T {
+    let resp = http.get(&url).header("authorization", format!("Bearer {ADMIN_TOKEN}")).send().await.expect("admin GET");
+    assert_eq!(resp.status(), 200, "GET {url} status");
+    resp.json().await.expect("decode admin GET JSON")
+}
+
+async fn collect_sse_events(http: &reqwest::Client, base_url: &str, task_id: &TaskId) -> Vec<(u64, String)> {
+    let resp = http
+        .get(format!("{base_url}/v1/tasks/{}/events", task_id.as_str()))
+        .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .send()
+        .await
+        .expect("GET /v1/tasks/{id}/events");
+    assert_eq!(resp.status(), 200, "SSE events endpoint must return 200");
+    let body = resp.text().await.expect("read SSE body");
+    let (mut events, mut cur_id, mut cur_ev) = (Vec::new(), None, None);
+    for line in body.lines().chain(std::iter::once("")) {
+        if let Some(s) = line.strip_prefix("id:") {
+            cur_id = s.trim().parse::<u64>().ok();
+        } else if let Some(s) = line.strip_prefix("event:") {
+            cur_ev = Some(s.trim().to_owned());
+        } else if line.is_empty()
+            && let (Some(id), Some(ev)) = (cur_id.take(), cur_ev.take())
+        {
+            events.push((id, ev));
+        }
+    }
+    events
 }
 
 #[tokio::test]
@@ -200,9 +257,7 @@ async fn live_api_dag_mcp_multiturn_steering_trajectory_usage_and_sqlite_wal_per
     let plan_id = "plan-live-api-e2e";
     let step1_task_id: TaskId;
     let steered_session_id: SessionId;
-    let expected_total_input_tokens: u64;
-    let expected_total_output_tokens: u64;
-    let expected_total_tasks: u64;
+    let mut tally = UsageTally::default();
 
     {
         let (base_url, orch, srv_handle) = spawn_live_server(&daemon_cfg).await;
@@ -294,18 +349,9 @@ async fn live_api_dag_mcp_multiturn_steering_trajectory_usage_and_sqlite_wal_per
         }
 
         // Claim Step 1 through McpProxyHub JSON-RPC 2.0.
-        let claimed1 = mcp_call(
-            &http,
-            &mcp_url,
-            2,
-            "tools/call",
-            json!({ "name": "swarm_task_claim", "arguments": { "role": "engineer" } }),
-        )
-        .await;
-        assert!(claimed1["error"].is_null(), "MCP claim error: {claimed1}");
-        assert_eq!(claimed1["result"]["structuredContent"]["claimed"]["task_id"], "dag-step-1-code");
-        let step1_attempt =
-            claimed1["result"]["structuredContent"]["claimed"]["attempt"].as_u64().expect("attempt") as u32;
+        let claimed1 = mcp_tool(&http, &mcp_url, 2, "swarm_task_claim", json!({ "role": "engineer" })).await;
+        assert_eq!(claimed1["claimed"]["task_id"], "dag-step-1-code");
+        let step1_attempt = claimed1["claimed"]["attempt"].as_u64().expect("attempt") as u32;
 
         // Step 2 must remain blocked while Step 1 is in progress.
         let blocked_claim = worker
@@ -319,20 +365,17 @@ async fn live_api_dag_mcp_multiturn_steering_trajectory_usage_and_sqlite_wal_per
         assert!(blocked_claim.task.is_none(), "dependent step 2 must not be claimable before step 1 completes");
 
         // Execute Step 1 against the REAL live LLM API via AgentSwarmClient::call_ai.
-        let mut step1_req = AiCallRequest::new(
+        let step1_req = live_ai_req(
+            &live.model,
+            run_id,
+            "You are a concise Rust engineer. Follow formatting instructions exactly.",
             "Write a short, pure Rust function `pub fn fibonacci(n: u32) -> u64` (iterative, no recursion) \
              and on the final line write `FIB10=55` after verifying fibonacci(10). Keep it concise.",
         )
-        .with_system_prompt("You are a concise Rust engineer. Follow formatting instructions exactly.")
-        .with_model(live.model.clone())
-        .with_harness_order(vec![HarnessKind::DirectApi])
-        .with_timeout(Duration::from_secs(90))
-        .with_metadata("run_id", run_id)
         .with_metadata("dag_task_id", "dag-step-1-code");
-        step1_req.tenant_id = Some(TENANT_ID.into());
-        step1_req.payer = PayerMode::ManagedApi;
 
         let step1_res = dataplane.call_ai(&step1_req).await.expect("live call_ai for DAG step 1");
+        tally.record(step1_res.usage.input_tokens, step1_res.usage.output_tokens);
         eprintln!(
             "[live_api_e2e] step1 task_id={} tokens=({}/{}) output_len={}",
             step1_res.task_id,
@@ -356,28 +399,24 @@ async fn live_api_dag_mcp_multiturn_steering_trajectory_usage_and_sqlite_wal_per
         step1_task_id = step1_res.task_id.clone();
 
         // Complete Step 1 via McpProxyHub, post summary to board, and store clean memory.
-        let step1_done = mcp_call(
+        let step1_done = mcp_tool(
             &http,
             &mcp_url,
             3,
-            "tools/call",
+            "swarm_task_update",
             json!({
-                "name": "swarm_task_update",
-                "arguments": {
-                    "task_id": "dag-step-1-code",
-                    "attempt": step1_attempt,
-                    "action": "complete",
-                    "result": {
-                        "swarm_task_id": step1_res.task_id.as_str(),
-                        "tokens": step1_res.usage.input_tokens + step1_res.usage.output_tokens,
-                        "snippet": step1_res.output
-                    }
+                "task_id": "dag-step-1-code",
+                "attempt": step1_attempt,
+                "action": "complete",
+                "result": {
+                    "swarm_task_id": step1_res.task_id.as_str(),
+                    "tokens": step1_res.usage.input_tokens + step1_res.usage.output_tokens,
+                    "snippet": step1_res.output
                 }
             }),
         )
         .await;
-        assert!(step1_done["error"].is_null(), "MCP complete error: {step1_done}");
-        assert_eq!(step1_done["result"]["structuredContent"]["status"], "completed");
+        assert_eq!(step1_done["status"], "completed");
 
         let wake = tokio::time::timeout(Duration::from_secs(5), wake_rx.recv())
             .await
@@ -385,44 +424,30 @@ async fn live_api_dag_mcp_multiturn_steering_trajectory_usage_and_sqlite_wal_per
             .expect("coordinator wake event");
         assert_eq!(wake.kind, "worker_done");
 
-        let board_post = mcp_call(
+        mcp_tool(
             &http,
             &mcp_url,
             4,
-            "tools/call",
-            json!({
-                "name": "swarm_board_post",
-                "arguments": {
-                    "kind": "artifact",
-                    "payload": { "task_id": "dag-step-1-code", "verified_fib10": 55 }
-                }
-            }),
+            "swarm_board_post",
+            json!({"kind": "artifact", "payload": {"task_id": "dag-step-1-code", "verified_fib10": 55}}),
         )
         .await;
-        assert!(board_post["error"].is_null(), "MCP board post error: {board_post}");
 
-        let mem_propose = mcp_call(
+        let mem_propose = mcp_tool(
             &http,
             &mcp_url,
             5,
-            "tools/call",
+            "swarm_memory_propose",
             json!({
-                "name": "swarm_memory_propose",
-                "arguments": {
-                    "key": "fibonacci-impl",
-                    "title": "Iterative Fibonacci verified",
-                    "content": "Step 1 produced an iterative Rust fibonacci(n) implementation where fibonacci(10) equals 55.",
-                    "tags": ["rust", "fibonacci"],
-                    "auto_accept": true
-                }
+                "key": "fibonacci-impl",
+                "title": "Iterative Fibonacci verified",
+                "content": "Step 1 produced an iterative Rust fibonacci(n) implementation where fibonacci(10) equals 55.",
+                "tags": ["rust", "fibonacci"],
+                "auto_accept": true
             }),
         )
         .await;
-        assert!(mem_propose["error"].is_null(), "MCP memory propose error: {mem_propose}");
-        assert!(
-            mem_propose["result"]["structuredContent"]["accepted_record"].is_object(),
-            "expected accepted_record object: {mem_propose}"
-        );
+        assert!(mem_propose["accepted_record"].is_object(), "expected accepted_record object: {mem_propose}");
 
         // Drop MCP route guard and verify immediate HTTP 404 route revocation.
         drop(mcp_guard);
@@ -447,34 +472,43 @@ async fn live_api_dag_mcp_multiturn_steering_trajectory_usage_and_sqlite_wal_per
             .expect("step 2 must be ready after step 1 completion");
         assert_eq!(claimed2.task_id, "dag-step-2-review");
 
-        let mut step2_task = TaskRequest::new(
-            HarnessKind::DirectApi,
+        let mut step2_task = live_task_req(
+            &live.model,
+            run_id,
             format!(
                 "Review the Rust code below. Verify whether fibonacci(0)=0, fibonacci(1)=1, and fibonacci(10)=55.\n\
                  Reply concisely starting with `VERDICT: PASS` if correct (or `VERDICT: FAIL` otherwise).\n\n{}",
                 step1_res.output
             ),
-        )
-        .with_tenant(TENANT_ID)
-        .with_policy(SessionPolicy::fresh_session());
-        step2_task.model = Some(live.model.clone());
-        step2_task.payer = PayerMode::ManagedApi;
-        step2_task.timeout_ms = Some(90_000);
-        step2_task.metadata.insert("run_id".into(), run_id.into());
+            SessionPolicy::fresh_session(),
+        );
         step2_task.metadata.insert("dag_task_id".into(), "dag-step-2-review".into());
 
-        let step2_sub = dataplane.submit_task(&step2_task, true).await.expect("live submit_task for DAG step 2");
-        let step2_res = step2_sub.result.expect("wait=true must return TaskResult");
-        let step2_usage = step2_res.usage.as_ref().expect("step 2 usage must be present");
+        // Submit Step 2 asynchronously (`wait = false`) and verify live SSE streaming on `/v1/tasks/{id}/events`.
+        let step2_sub = dataplane.submit_task(&step2_task, false).await.expect("live async submit_task for DAG step 2");
+        let step2_task_id = TaskId::new(step2_sub.task_id.clone());
+        let sse_events = collect_sse_events(&http, &base_url, &step2_task_id).await;
+        assert!(
+            sse_events.windows(2).all(|w| w[0].0 < w[1].0),
+            "SSE event sequence IDs must be strictly increasing: {sse_events:?}"
+        );
+        let sse_kinds: Vec<&str> = sse_events.iter().map(|(_, k)| k.as_str()).collect();
+        for required_ev in ["queued", "routed", "session_started", "agent_message_chunk", "usage_update", "finished"] {
+            assert!(sse_kinds.contains(&required_ev), "live SSE stream missing `{required_ev}` event: {sse_kinds:?}");
+        }
+        let step2_res =
+            dataplane.await_task_completion(&step2_task_id, Duration::from_secs(90)).await.expect("await step 2");
+        tally.record(step2_res.usage.input_tokens, step2_res.usage.output_tokens);
         eprintln!(
-            "[live_api_e2e] step2 task_id={} tokens=({}/{}) output_len={}",
+            "[live_api_e2e] step2 task_id={} tokens=({}/{}) output_len={} sse_events={}",
             step2_res.task_id,
-            step2_usage.input_tokens,
-            step2_usage.output_tokens,
-            step2_res.output.len()
+            step2_res.usage.input_tokens,
+            step2_res.usage.output_tokens,
+            step2_res.output.len(),
+            sse_events.len()
         );
         assert!(step2_res.output.contains("VERDICT: PASS"), "step 2 review should pass, got: {}", step2_res.output);
-        assert!(step2_usage.input_tokens > 0 && step2_usage.output_tokens > 0);
+        assert!(step2_res.usage.input_tokens > 0 && step2_res.usage.output_tokens > 0);
 
         let completed2 = worker
             .update_workflow_task(&pb::UpdateWorkflowTaskRequest {
@@ -497,19 +531,16 @@ async fn live_api_dag_mcp_multiturn_steering_trajectory_usage_and_sqlite_wal_per
         // ------------------------------------------------------------------
         // 2. Multi-turn Session Reuse + Real Operator Steering & Follow-Up
         // ------------------------------------------------------------------
-        let mut turn1_req = AiCallRequest::new(
+        let turn1_req = live_ai_req(
+            &live.model,
+            run_id,
+            "You are a precise assistant. Remember values from earlier turns and follow all operator steering instructions verbatim.",
             "Remember this project codename for our next turn: `QUARTZ-427`. \
              Reply with a single line: `STORED QUARTZ-427`.",
-        )
-        .with_system_prompt("You are a precise assistant. Remember values from earlier turns and follow all operator steering instructions verbatim.")
-        .with_model(live.model.clone())
-        .with_harness_order(vec![HarnessKind::DirectApi])
-        .with_timeout(Duration::from_secs(90))
-        .with_metadata("run_id", run_id);
-        turn1_req.tenant_id = Some(TENANT_ID.into());
-        turn1_req.payer = PayerMode::ManagedApi;
+        );
 
         let turn1 = dataplane.call_ai(&turn1_req).await.expect("live turn 1");
+        tally.record(turn1.usage.input_tokens, turn1.usage.output_tokens);
         eprintln!(
             "[live_api_e2e] turn1 session_id={} tokens=({}/{})",
             turn1.session_id, turn1.usage.input_tokens, turn1.usage.output_tokens
@@ -535,21 +566,19 @@ async fn live_api_dag_mcp_multiturn_steering_trajectory_usage_and_sqlite_wal_per
         assert_eq!(followed.delivery_mode, "deliver_when_idle");
 
         // Turn 2 reuses the live session; orchestrator drains and injects both steering & follow-up.
-        let mut turn2_task = TaskRequest::new(
-            HarnessKind::DirectApi,
+        let turn2_task = live_task_req(
+            &live.model,
+            run_id,
             "What project codename did I ask you to remember in the previous turn? \
-             Follow every operator steering and follow-up instruction above in your concise reply.",
-        )
-        .with_tenant(TENANT_ID)
-        .with_policy(SessionPolicy::reuse(steered_session_id.clone()));
-        turn2_task.model = Some(live.model.clone());
-        turn2_task.payer = PayerMode::ManagedApi;
-        turn2_task.timeout_ms = Some(90_000);
-        turn2_task.metadata.insert("run_id".into(), run_id.into());
+             Follow every operator steering and follow-up instruction above in your concise reply."
+                .into(),
+            SessionPolicy::reuse(steered_session_id.clone()),
+        );
 
         let turn2_sub = dataplane.submit_task(&turn2_task, true).await.expect("live turn 2 reuse_session");
         let turn2 = turn2_sub.result.expect("wait=true returns turn 2 result");
         let turn2_usage = turn2.usage.as_ref().expect("turn 2 usage must be present");
+        tally.record(turn2_usage.input_tokens, turn2_usage.output_tokens);
         eprintln!(
             "[live_api_e2e] turn2 session_id={} tokens=({}/{}) output={:?}",
             turn2.session_id, turn2_usage.input_tokens, turn2_usage.output_tokens, turn2.output
@@ -575,6 +604,47 @@ async fn live_api_dag_mcp_multiturn_steering_trajectory_usage_and_sqlite_wal_per
         let capsule = tenant.export_capsule(&steered_session_id).await.expect("export multi-turn capsule");
         assert_eq!(capsule.session_id, steered_session_id);
         assert!(capsule.turns.len() >= 4, "multi-turn capsule should contain >= 4 turns, got {}", capsule.turns.len());
+        // Close multi-turn session (flushing capsule & retired fence to SQLite WAL) before running the next
+        // fresh-session task, then queue a steering message that MUST survive daemon restart & capsule rehydration.
+        assert!(tenant.close_session(&steered_session_id).await.expect("close session"));
+        human_ui
+            .steer_session(&steered_session_id, "You MUST include the exact token `RELOAD-STEER-88` in your reply.")
+            .await
+            .expect("queue post-restart steering RPC");
+
+        // ------------------------------------------------------------------
+        // 2b. Live Strict `json_schema` Structured Output via `call_ai`
+        // ------------------------------------------------------------------
+        let schema_req = live_ai_req(
+            &live.model,
+            run_id,
+            "Respond only with strict JSON conforming to the provided schema.",
+            "Return JSON describing the Fibonacci verification: language must be \"rust\" and fib10 must be 55.",
+        )
+        .with_json_schema(
+            "fib_summary",
+            json!({
+                "type": "object",
+                "properties": { "language": { "type": "string" }, "fib10": { "type": "integer" } },
+                "required": ["language", "fib10"],
+                "additionalProperties": false
+            }),
+        );
+
+        let schema_res = dataplane.call_ai(&schema_req).await.expect("live json_schema call_ai");
+        tally.record(schema_res.usage.input_tokens, schema_res.usage.output_tokens);
+        let parsed_json: Value = serde_json::from_str(schema_res.output.trim())
+            .unwrap_or_else(|e| panic!("strict json_schema output is not valid JSON ({e}): {}", schema_res.output));
+        assert_eq!(
+            parsed_json["language"].as_str().map(str::to_ascii_lowercase).as_deref(),
+            Some("rust"),
+            "unexpected language in structured output: {parsed_json}"
+        );
+        assert_eq!(parsed_json["fib10"].as_u64(), Some(55), "unexpected fib10 in structured output: {parsed_json}");
+        eprintln!(
+            "[live_api_e2e] json_schema task_id={} tokens=({}/{}) json={}",
+            schema_res.task_id, schema_res.usage.input_tokens, schema_res.usage.output_tokens, parsed_json
+        );
 
         // ------------------------------------------------------------------
         // 3. TrajectoryDocument (/v1/tasks/{id}/trajectory) & UsageLedger
@@ -589,14 +659,8 @@ async fn live_api_dag_mcp_multiturn_steering_trajectory_usage_and_sqlite_wal_per
         assert!(rpc_usage.input_tokens > 0 && rpc_usage.output_tokens > 0);
 
         // Also hit the REST endpoint `GET /v1/tasks/{id}/trajectory` directly.
-        let rest_traj_resp = http
-            .get(format!("{base_url}/v1/tasks/{}/trajectory", step1_task_id.as_str()))
-            .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
-            .send()
-            .await
-            .expect("GET /v1/tasks/{id}/trajectory");
-        assert_eq!(rest_traj_resp.status(), 200);
-        let doc_from_rest: TrajectoryDocument = rest_traj_resp.json().await.expect("parse REST trajectory doc");
+        let doc_from_rest: TrajectoryDocument =
+            get_admin_json(&http, format!("{base_url}/v1/tasks/{}/trajectory", step1_task_id.as_str())).await;
         assert_eq!(doc_from_rest.task_id, step1_task_id.as_str());
         assert!(
             doc_from_rest.entries.iter().any(
@@ -605,39 +669,26 @@ async fn live_api_dag_mcp_multiturn_steering_trajectory_usage_and_sqlite_wal_per
             "trajectory must include assistant message entry"
         );
 
-        // Verify UsageLedger via both Protobuf RPC and REST `/v1/quota/status`.
+        // Verify UsageLedger via both Protobuf RPC and REST `/v1/quota/status` with exact token-sum reconciliation.
         let quota_pb = admin.get_quota_status().await.expect("RPC get_quota_status");
         let live_scope = quota_pb
             .ledger
             .iter()
             .find(|s| s.scope.as_ref().is_some_and(|sc| sc.tenant == TENANT_ID))
             .expect("live-e2e tenant scope must exist in UsageLedger");
-        assert!(live_scope.tasks >= 4, "expected >= 4 live tasks recorded, got {}", live_scope.tasks);
-        assert!(live_scope.input_tokens > 0, "expected real input_tokens in UsageLedger");
-        assert!(live_scope.output_tokens > 0, "expected real output_tokens in UsageLedger");
-        expected_total_input_tokens = live_scope.input_tokens;
-        expected_total_output_tokens = live_scope.output_tokens;
-        expected_total_tasks = live_scope.tasks;
-
-        let rest_quota: Value = http
-            .get(format!("{base_url}/v1/quota/status"))
-            .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
-            .send()
-            .await
-            .expect("GET /v1/quota/status")
-            .json()
-            .await
-            .expect("decode quota JSON");
-        assert!(
-            rest_quota["ledger"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|entry| entry["scope"]["tenant"] == TENANT_ID && entry["tasks"].as_u64().unwrap_or(0) >= 4)
+        assert_eq!(
+            (live_scope.tasks, live_scope.input_tokens, live_scope.output_tokens),
+            (tally.tasks, tally.input_tokens, tally.output_tokens)
         );
 
-        // Close multi-turn session cleanly so its capsule & retired fence persist in SQLite WAL.
-        assert!(tenant.close_session(&steered_session_id).await.expect("close session"));
+        let rest_quota: Value = get_admin_json(&http, format!("{base_url}/v1/quota/status")).await;
+        assert!(rest_quota["ledger"].as_array().unwrap().iter().any(|e| {
+            e["scope"]["tenant"] == TENANT_ID
+                && e["tasks"].as_u64() == Some(tally.tasks)
+                && e["input_tokens"].as_u64() == Some(tally.input_tokens)
+                && e["output_tokens"].as_u64() == Some(tally.output_tokens)
+        }));
+
         orch.persist_runtime_snapshots();
         orch.shutdown(Duration::from_secs(5)).await;
         srv_handle.abort();
@@ -668,27 +719,28 @@ async fn live_api_dag_mcp_multiturn_steering_trajectory_usage_and_sqlite_wal_per
     let persisted_ledger = direct_store.load_usage_ledger().expect("load_usage_ledger");
     let persisted_scope =
         persisted_ledger.iter().find(|s| s.scope.tenant == TENANT_ID).expect("usage_ledger row must persist in SQLite");
-    assert_eq!(persisted_scope.tasks, expected_total_tasks);
-    assert_eq!(persisted_scope.input_tokens, expected_total_input_tokens);
-    assert_eq!(persisted_scope.output_tokens, expected_total_output_tokens);
+    assert_eq!(
+        (persisted_scope.tasks, persisted_scope.input_tokens, persisted_scope.output_tokens),
+        (tally.tasks, tally.input_tokens, tally.output_tokens)
+    );
+    let persisted_queued = direct_store.load_queued_messages().expect("load_queued_messages");
+    assert!(
+        persisted_queued
+            .iter()
+            .any(|m| m.session_id == steered_session_id.as_str() && m.content.contains("RELOAD-STEER-88")),
+        "queued steering message must persist in SQLite WAL across restart"
+    );
     drop(direct_store);
 
-    // Reopen a brand-new SwarmOrchestrator against the exact same SQLite WAL state_dir.
-    let reloaded_orch = daemon_cfg.build().await.expect("reopen SwarmOrchestrator from SQLite WAL");
+    // Boot a brand-new live server against the exact same SQLite WAL state_dir.
+    let (reloaded_url, reloaded_orch, reloaded_srv) = spawn_live_server(&daemon_cfg).await;
+    let reloaded_dataplane = make_client(&reloaded_url, DATAPLANE_TOKEN);
     let report = reloaded_orch.reconciliation_report();
     assert!(report.capsules_loaded >= 1, "expected persisted capsule reloaded: {report:?}");
     assert!(report.retired_fences_loaded >= 1, "expected retired fence reloaded: {report:?}");
     assert!(report.ledger_scopes_loaded >= 1, "expected usage_ledger scope reloaded: {report:?}");
 
-    let reloaded_scope = reloaded_orch
-        .quota_status()
-        .ledger
-        .into_iter()
-        .find(|s| s.scope.tenant == TENANT_ID)
-        .expect("reloaded UsageLedger scope");
-    assert_eq!(reloaded_scope.tasks, expected_total_tasks);
-    assert_eq!(reloaded_scope.input_tokens, expected_total_input_tokens);
-    assert_eq!(reloaded_scope.output_tokens, expected_total_output_tokens);
+    assert_orch_ledger(&reloaded_orch, tally.tasks, tally.input_tokens, tally.output_tokens);
 
     let reloaded_capsule =
         reloaded_orch.export_capsule(&steered_session_id).await.expect("export persisted capsule after reload");
@@ -702,14 +754,43 @@ async fn live_api_dag_mcp_multiturn_steering_trajectory_usage_and_sqlite_wal_per
         reloaded_orch.dag_runner().query_memory(run_id, "fibonacci", 5).expect("query persisted memory after reload");
     assert!(!reloaded_mem.is_empty(), "indexed memory must survive SQLite reload");
 
+    // Continue the persisted session LIVE on Server #2 via `call_ai` + `ImportCapsuleToFresh`:
+    // proves SQLite WAL capsule history + persisted steering survive daemon restart end-to-end.
+    let turn3_req = live_ai_req(
+        &live.model,
+        run_id,
+        "You are a precise assistant. Preserve context from imported conversation history and follow all operator steering instructions verbatim.",
+        "State the project codename from our earlier conversation and follow every operator steering instruction above.",
+    )
+    .with_policy(SessionPolicy::ReuseSession {
+        session_id: steered_session_id.clone(),
+        expected_fence: None,
+        on_missing: OnMissing::ImportCapsuleToFresh,
+    });
+
+    let turn3 =
+        reloaded_dataplane.call_ai(&turn3_req).await.expect("live post-restart turn 3 via ImportCapsuleToFresh");
     eprintln!(
-        "[live_api_e2e] ALL CHECKS PASSED: tasks={} input_tokens={} output_tokens={} dag={}/{} persisted_in_wal=true",
-        expected_total_tasks,
-        expected_total_input_tokens,
-        expected_total_output_tokens,
-        reloaded_plan.completed,
-        reloaded_plan.total
+        "[live_api_e2e] turn3(post-restart) session_id={} tokens=({}/{}) output={:?}",
+        turn3.session_id, turn3.usage.input_tokens, turn3.usage.output_tokens, turn3.output
+    );
+    assert_eq!(turn3.session_id, steered_session_id);
+    assert!(turn3.output.contains("QUARTZ-427"), "post-restart capsule lost turn 1 codename: {}", turn3.output);
+    assert!(
+        turn3.output.contains("RELOAD-STEER-88"),
+        "post-restart call_ai did not receive persisted steering: {}",
+        turn3.output
+    );
+    assert!(reloaded_orch.hitl_broker().list_queued_messages(&steered_session_id).is_empty());
+
+    tally.record(turn3.usage.input_tokens, turn3.usage.output_tokens);
+    assert_orch_ledger(&reloaded_orch, tally.tasks, tally.input_tokens, tally.output_tokens);
+
+    eprintln!(
+        "[live_api_e2e] ALL CHECKS PASSED: tasks={} input_tokens={} output_tokens={} dag={}/{} sse=ok json_schema=ok post_restart_resume=ok",
+        tally.tasks, tally.input_tokens, tally.output_tokens, reloaded_plan.completed, reloaded_plan.total
     );
 
     reloaded_orch.shutdown(Duration::from_secs(5)).await;
+    reloaded_srv.abort();
 }

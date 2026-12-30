@@ -190,6 +190,23 @@ impl HitlBroker {
         self.inner.lock().attention.insert(session_id.clone(), state);
     }
 
+    /// Update [`SessionAttentionState`] for `session_id` unless pending
+    /// permissions or unresolved human questions require attention to remain
+    /// `NeedsPermission` or `WaitingForAnswer`.
+    pub fn set_attention_state_if_unblocked(&self, session_id: &SessionId, state: SessionAttentionState) {
+        let has_open_q = self.has_open_questions(session_id);
+        let mut inner = self.inner.lock();
+        if !inner.gate.list_pending_for_session(session_id.as_str()).is_empty() {
+            inner.attention.insert(session_id.clone(), SessionAttentionState::NeedsPermission);
+            return;
+        }
+        if has_open_q {
+            inner.attention.insert(session_id.clone(), SessionAttentionState::WaitingForAnswer);
+            return;
+        }
+        inner.attention.insert(session_id.clone(), state);
+    }
+
     /// Register an async permission request and return `(PendingPermissionView, oneshot::Receiver)`.
     ///
     /// If the `(session_id, tool_name, command)` is already preapproved by a
@@ -527,8 +544,14 @@ impl HitlBroker {
         session_id: &SessionId,
         at_step_boundary: bool,
     ) -> Vec<QueuedSessionMessage> {
+        if self.has_open_questions(session_id) {
+            return Vec::new();
+        }
         let delivered = {
             let mut inner = self.inner.lock();
+            if !inner.gate.list_pending_for_session(session_id.as_str()).is_empty() {
+                return Vec::new();
+            }
             let state = inner.attention.get(session_id).copied().unwrap_or(SessionAttentionState::Completed);
             let Some(q) = inner.queued_messages.get_mut(session_id) else {
                 return Vec::new();
@@ -549,6 +572,32 @@ impl HitlBroker {
             let _ = self.store.delete_queued_message(&msg.message_id);
         }
         delivered
+    }
+
+    /// Drain queued steering / follow-up messages eligible at the start of a
+    /// new inter-turn dispatch (when no prior turn is running).
+    ///
+    /// Never delivers while pending permissions, open questions, or `Stalled`
+    /// attention state require human intervention; settles stale post-resolution
+    /// `Thinking` / `RunningTool` states to `Completed` at the idle turn boundary.
+    pub fn drain_messages_for_new_turn(&self, session_id: &SessionId) -> Vec<QueuedSessionMessage> {
+        if self.has_open_questions(session_id) {
+            return Vec::new();
+        }
+        {
+            let mut inner = self.inner.lock();
+            if !inner.gate.list_pending_for_session(session_id.as_str()).is_empty() {
+                inner.attention.insert(session_id.clone(), SessionAttentionState::NeedsPermission);
+                return Vec::new();
+            }
+            if matches!(
+                inner.attention.get(session_id),
+                Some(SessionAttentionState::Thinking | SessionAttentionState::RunningTool)
+            ) {
+                inner.attention.insert(session_id.clone(), SessionAttentionState::Completed);
+            }
+        }
+        self.drain_deliverable_messages(session_id, true)
     }
 
     /// Cancel and wake any parked permission or question waiters bound to

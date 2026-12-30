@@ -4,12 +4,13 @@
 //! 3-failure circuit breaker, Cedar pre-flight admission, and async HITL.
 
 use agent_swarm_core::{
-    ApprovalActor, FenceToken, HarnessKind, LivenessProof, PayerMode, PermissionApproval, PermissionScope,
-    QueuedMessageDelivery, ReleasePolicy, SandboxTier, SessionId, SessionPolicy, SlotLifecyclePhase, TaskRequest,
-    WorktreeBatchConfig, WorktreeConfig, WorktreeLocationMode, now_ms,
+    ApprovalActor, FenceToken, HarnessKind, LivenessProof, OnMissing, PayerMode, PermissionApproval, PermissionScope,
+    QueuedMessageDelivery, ReleasePolicy, SandboxTier, SessionAttentionState, SessionId, SessionPolicy,
+    SlotLifecyclePhase, TaskRequest, WorktreeBatchConfig, WorktreeConfig, WorktreeLocationMode, now_ms,
 };
 use agent_swarm_harnesses::HarnessRegistry;
 use agent_swarm_harnesses::custom::CustomCliDriver;
+use agent_swarm_harnesses::direct_api::{DirectApiConfig, DirectApiDriver, DirectApiWireApi, META_USER_PROMPT};
 use agent_swarm_orchestrator::{
     OrchestratorConfig, PersistedDispatchRow, SessionMcpScope, SwarmOrchestrator, WarmPoolSpec,
 };
@@ -1103,4 +1104,318 @@ async fn queued_steering_and_follow_up_messages_deliver_on_reused_session_turn()
     );
 
     orch.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn queued_steering_never_bypasses_pending_permission_or_open_question_across_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let orch = build_mock_orchestrator(
+        &state_dir,
+        Arc::new(AuthPool::new(PoolStrategy::default(), vec![])),
+        Arc::new(UsageLedger::new()),
+        |_| {},
+    );
+
+    let first = orch
+        .run(TaskRequest::new(HarnessKind::Custom("echo".into()), "turn-1").with_policy(SessionPolicy::fresh_session()))
+        .await
+        .unwrap();
+    let sid = first.session_id.clone();
+
+    // 1. Pending permission MUST block steering across BOTH turn-2 and turn-3 (attention must stay NeedsPermission).
+    let (pv, _perm_rx) = orch
+        .hitl_broker()
+        .enqueue_permission(&sid, None, "shell", &json!({"cmd": "rm -rf /tmp/x"}), Some("rm -rf /tmp/x".into()))
+        .unwrap()
+        .unwrap();
+    orch.hitl_broker()
+        .enqueue_session_message(&sid, "permission-gated-steer", QueuedMessageDelivery::DeliverOnNextStep)
+        .unwrap();
+
+    for turn_label in ["turn-2-while-perm-pending", "turn-3-while-perm-still-pending"] {
+        let out = orch
+            .run(
+                TaskRequest::new(HarnessKind::Custom("echo".into()), turn_label)
+                    .with_policy(SessionPolicy::reuse(sid.clone())),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !out.output.contains("permission-gated-steer"),
+            "{turn_label} bypassed pending HITL permission: {}",
+            out.output
+        );
+        assert_eq!(
+            orch.hitl_broker().attention_state(&sid),
+            SessionAttentionState::NeedsPermission,
+            "{turn_label} clobbered NeedsPermission attention state"
+        );
+        assert_eq!(orch.hitl_broker().list_queued_messages(&sid).len(), 1);
+    }
+
+    // Approving the permission unblocks delivery on the next turn.
+    orch.hitl_broker()
+        .approve_permission(PermissionApproval {
+            request_id: pv.request_id,
+            actor: ApprovalActor::HumanUi { ui_nonce: pv.ui_nonce },
+            input_digest: pv.input_digest,
+            scope: PermissionScope::Once,
+        })
+        .unwrap();
+    let after_approve = orch
+        .run(
+            TaskRequest::new(HarnessKind::Custom("echo".into()), "turn-4-after-approve")
+                .with_policy(SessionPolicy::reuse(sid.clone())),
+        )
+        .await
+        .unwrap();
+    assert!(
+        after_approve.output.contains("permission-gated-steer"),
+        "steering must deliver after permission approval: {}",
+        after_approve.output
+    );
+    assert!(orch.hitl_broker().list_queued_messages(&sid).is_empty());
+
+    // 2. Open human question MUST block BOTH steering and follow-up across multiple turns.
+    let (gate, _q_rx) = orch
+        .hitl_broker()
+        .ask_human(None, &sid, "question", "Proceed with migration?", vec!["yes".into(), "no".into()])
+        .unwrap();
+    orch.hitl_broker()
+        .enqueue_session_message(&sid, "question-gated-steer", QueuedMessageDelivery::DeliverOnNextStep)
+        .unwrap();
+    orch.hitl_broker()
+        .enqueue_session_message(&sid, "question-gated-followup", QueuedMessageDelivery::DeliverWhenIdle)
+        .unwrap();
+
+    for turn_label in ["turn-5-while-question-open", "turn-6-while-question-still-open"] {
+        let out = orch
+            .run(
+                TaskRequest::new(HarnessKind::Custom("echo".into()), turn_label)
+                    .with_policy(SessionPolicy::reuse(sid.clone())),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !out.output.contains("question-gated-steer") && !out.output.contains("question-gated-followup"),
+            "{turn_label} bypassed open human question: {}",
+            out.output
+        );
+        assert_eq!(
+            orch.hitl_broker().attention_state(&sid),
+            SessionAttentionState::WaitingForAnswer,
+            "{turn_label} clobbered WaitingForAnswer attention state"
+        );
+        assert_eq!(orch.hitl_broker().list_queued_messages(&sid).len(), 2);
+    }
+
+    // Answering the question unblocks delivery on the next turn.
+    orch.hitl_broker().answer_question(&gate.gate_id, json!("yes"), "reviewer").unwrap();
+    let after_answer = orch
+        .run(
+            TaskRequest::new(HarnessKind::Custom("echo".into()), "turn-7-after-answer")
+                .with_policy(SessionPolicy::reuse(sid.clone())),
+        )
+        .await
+        .unwrap();
+    assert!(
+        after_answer.output.contains("question-gated-steer") && after_answer.output.contains("question-gated-followup"),
+        "queued messages must deliver after question is answered: {}",
+        after_answer.output
+    );
+    assert!(orch.hitl_broker().list_queued_messages(&sid).is_empty());
+
+    orch.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn queued_steering_survives_sqlite_reload_capsule_import_and_quota_failover_with_call_ai_metadata() {
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::{Json, Router, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct LoopbackState {
+        slot_a_calls: Arc<AtomicUsize>,
+    }
+
+    async fn chat_handler(
+        State(st): State<LoopbackState>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+        if auth == "Bearer canary-slot-a-token" {
+            let n = st.slot_a_calls.fetch_add(1, Ordering::SeqCst);
+            if n >= 1 {
+                return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": {"message": "rate_limit_exceeded"}})));
+            }
+        }
+        let joined = body["messages"]
+            .as_array()
+            .map(|arr| {
+                arr.iter().filter_map(|m| m.get("content").and_then(Value::as_str)).collect::<Vec<_>>().join(" || ")
+            })
+            .unwrap_or_default();
+        (
+            StatusCode::OK,
+            Json(json!({
+                "choices": [{"message": {"role": "assistant", "content": format!("ECHO[{auth}]: {joined}")}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 7}
+            })),
+        )
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_state = LoopbackState { slot_a_calls: Arc::new(AtomicUsize::new(0)) };
+    let app = Router::new().route("/v1/chat/completions", post(chat_handler)).with_state(srv_state);
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let build_direct_orch = |slots: Vec<AuthSlot>| {
+        let mut reg = HarnessRegistry::new();
+        reg.register(Arc::new(DirectApiDriver::new(DirectApiConfig {
+            base_url: Some(format!("http://{addr}/v1")),
+            default_model: Some("test-model".into()),
+            wire_api: DirectApiWireApi::ChatCompletions,
+            allow_private_endpoints: true,
+            ..DirectApiConfig::default()
+        })));
+        let provider = Arc::new(LocalProcessProvider::new(LocalProcessConfig::new(state_dir.join("sb"))).unwrap());
+        let pool = Arc::new(AuthPool::new(PoolStrategy::default(), slots));
+        let orch = SwarmOrchestrator::builder()
+            .registry(reg)
+            .provider(provider)
+            .auth_pool(Arc::clone(&pool))
+            .ledger(Arc::new(UsageLedger::new()))
+            .config(OrchestratorConfig {
+                state_dir: Some(state_dir.clone()),
+                enable_builtin_swarm_mcp: false,
+                ..OrchestratorConfig::default()
+            })
+            .build()
+            .unwrap();
+        (orch, pool)
+    };
+
+    let make_slots = || {
+        vec![
+            AuthSlot::new("slot-a", "direct_api", "acct-a", PayerMode::ManagedApi)
+                .with_env("OPENAI_API_KEY", "canary-slot-a-token"),
+            AuthSlot::new("slot-b", "direct_api", "acct-b", PayerMode::ManagedApi)
+                .with_env("OPENAI_API_KEY", "canary-slot-b-token"),
+        ]
+    };
+
+    // Part A: Mid-turn 429 quota failover on `run_reuse` with `META_USER_PROMPT` (`call_ai` shape).
+    let sid: SessionId;
+    {
+        let (orch, _pool) = build_direct_orch(make_slots());
+        let mut req1 =
+            TaskRequest::new(HarnessKind::DirectApi, "combined turn 1").with_policy(SessionPolicy::fresh_session());
+        req1.metadata.insert(META_USER_PROMPT.into(), "REMEMBER-CODENAME-99".into());
+        let r1 = orch.run(req1).await.unwrap();
+        assert_eq!(r1.auth_slot.as_deref(), Some("slot-a"));
+        sid = r1.session_id.clone();
+
+        orch.hitl_broker()
+            .enqueue_session_message(&sid, "STEER-SURVIVES-429", QueuedMessageDelivery::DeliverOnNextStep)
+            .unwrap();
+
+        let mut req2 =
+            TaskRequest::new(HarnessKind::DirectApi, "combined turn 2").with_policy(SessionPolicy::reuse(sid.clone()));
+        req2.metadata.insert(META_USER_PROMPT.into(), "turn 2 explicit user prompt".into());
+        let r2 = orch.run(req2).await.unwrap();
+        assert_eq!(r2.auth_slot.as_deref(), Some("slot-b"), "429 must rotate from slot-a to slot-b");
+        assert!(r2.output.contains("STEER-SURVIVES-429"), "steering lost across 429 quota failover: {}", r2.output);
+        assert!(
+            r2.output.contains("REMEMBER-CODENAME-99"),
+            "capsule context lost across 429 quota failover: {}",
+            r2.output
+        );
+        assert!(orch.hitl_broker().list_queued_messages(&sid).is_empty());
+
+        // Close session and persist a new steering message before simulated daemon restart.
+        assert!(orch.close_session(&sid).await.unwrap());
+        orch.hitl_broker()
+            .enqueue_session_message(&sid, "STEER-SURVIVES-RESTART", QueuedMessageDelivery::DeliverOnNextStep)
+            .unwrap();
+        orch.hitl_broker()
+            .enqueue_session_message(&sid, "FOLLOWUP-SURVIVES-RESTART", QueuedMessageDelivery::DeliverWhenIdle)
+            .unwrap();
+        orch.persist_runtime_snapshots();
+        orch.shutdown(Duration::from_secs(2)).await;
+    }
+
+    // Part B: Reload fresh orchestrator from SQLite WAL and resume via `ImportCapsuleToFresh` with `META_USER_PROMPT`,
+    // then Part C: verify bound auth-slot pre-turn cooldown failover also delivers queued steering.
+    {
+        let (reloaded, reloaded_pool) = build_direct_orch(vec![
+            AuthSlot::new("slot-b", "direct_api", "acct-b", PayerMode::ManagedApi)
+                .with_env("OPENAI_API_KEY", "canary-slot-b-token"),
+            AuthSlot::new("slot-c", "direct_api", "acct-c", PayerMode::ManagedApi)
+                .with_env("OPENAI_API_KEY", "canary-slot-c-token"),
+        ]);
+        let mut req3 =
+            TaskRequest::new(HarnessKind::DirectApi, "combined turn 3").with_policy(SessionPolicy::ReuseSession {
+                session_id: sid.clone(),
+                expected_fence: None,
+                on_missing: OnMissing::ImportCapsuleToFresh,
+            });
+        req3.metadata.insert(META_USER_PROMPT.into(), "turn 3 after restart".into());
+        let r3 = reloaded.run(req3).await.unwrap();
+        assert_eq!(r3.auth_slot.as_deref(), Some("slot-b"));
+        assert!(
+            r3.output.contains("STEER-SURVIVES-RESTART"),
+            "persisted steering lost across SQLite reload + ImportCapsuleToFresh: {}",
+            r3.output
+        );
+        assert!(
+            r3.output.contains("FOLLOWUP-SURVIVES-RESTART"),
+            "persisted follow-up lost across SQLite reload + ImportCapsuleToFresh: {}",
+            r3.output
+        );
+        assert!(
+            r3.output.contains("REMEMBER-CODENAME-99"),
+            "persisted capsule history lost across SQLite reload: {}",
+            r3.output
+        );
+        assert!(reloaded.hitl_broker().list_queued_messages(&sid).is_empty());
+
+        // Part C: Bound slot enters cooldown before Turn 4 (`run_reuse` cooldown failover -> `run_fresh_inner`).
+        reloaded_pool.mark_exhausted(
+            "slot-b",
+            &QuotaFrame {
+                retry_after_ms: 120_000,
+                reset_at_ms: now_ms() + 120_000,
+                clamped: false,
+                reason: "pre-turn cooldown".into(),
+            },
+            now_ms(),
+        );
+        reloaded
+            .hitl_broker()
+            .enqueue_session_message(&sid, "STEER-SURVIVES-COOLDOWN", QueuedMessageDelivery::DeliverOnNextStep)
+            .unwrap();
+        let mut req4 =
+            TaskRequest::new(HarnessKind::DirectApi, "combined turn 4").with_policy(SessionPolicy::reuse(sid.clone()));
+        req4.metadata.insert(META_USER_PROMPT.into(), "turn 4 after cooldown".into());
+        let r4 = reloaded.run(req4).await.unwrap();
+        assert_eq!(r4.auth_slot.as_deref(), Some("slot-c"), "cooldown must rotate from slot-b to slot-c");
+        assert!(
+            r4.output.contains("STEER-SURVIVES-COOLDOWN"),
+            "steering lost across bound-slot cooldown failover: {}",
+            r4.output
+        );
+        assert!(reloaded.hitl_broker().list_queued_messages(&sid).is_empty());
+        reloaded.shutdown(Duration::from_secs(2)).await;
+    }
+
+    srv.abort();
 }
