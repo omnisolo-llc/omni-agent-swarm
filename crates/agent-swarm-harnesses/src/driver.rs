@@ -923,6 +923,15 @@ pub trait LiveSession: Send + Sync {
     fn kind(&self) -> HarnessKind;
     /// Harness-native resume handle (ACP session id, `--resume` id, thread id).
     fn native_handle(&self) -> Option<String>;
+    /// Subscribe to optional status hints from this session's managed process.
+    /// These observations cannot grant permissions or settle dispatches.
+    fn subscribe_attention(&self) -> Option<tokio::sync::watch::Receiver<Option<crate::AttentionUpdate>>> {
+        None
+    }
+    /// Process-exit evidence supplied by the OS, independent of child-generated status messages.
+    fn subscribe_exit(&self) -> Option<tokio::sync::watch::Receiver<Option<agent_swarm_core::LivenessProof>>> {
+        None
+    }
     /// Run one prompt turn to completion, streaming events via [`LiveSession::events`].
     ///
     /// If the token returned by [`LiveSession::cancel_token`] fires during the

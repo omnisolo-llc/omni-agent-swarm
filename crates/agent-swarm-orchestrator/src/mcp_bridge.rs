@@ -263,7 +263,13 @@ impl SwarmMcpBridge {
                 let ttl = args.get("lease_ttl_ms").and_then(Value::as_i64).unwrap_or(60_000);
                 let claimed = self
                     .dag_runner
-                    .claim_task(scope.session_id.as_str(), role, ttl)
+                    .claim_task_in_scope(
+                        scope.session_id.as_str(),
+                        role,
+                        ttl,
+                        Some(&scope.run_id),
+                        scope.tenant_id.as_deref(),
+                    )
                     .map_err(|e| (-32000, e.to_string()))?;
                 Ok(json!({ "claimed": claimed }))
             }
@@ -273,6 +279,14 @@ impl SwarmMcpBridge {
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .ok_or((-32602, "missing required `task_id`".to_owned()))?;
+                if !self
+                    .dag_runner
+                    .queue_store()
+                    .task_in_scope(task_id, Some(&scope.run_id), scope.tenant_id.as_deref())
+                    .map_err(|e| (-32000, e.to_string()))?
+                {
+                    return Err((-32003, "SCOPE_VIOLATION: task outside the session run".into()));
+                }
                 let attempt = args
                     .get("attempt")
                     .and_then(Value::as_u64)

@@ -183,6 +183,17 @@ pub async fn read_bounded_lossy_line<R>(reader: &mut R, max_bytes: usize) -> std
 where
     R: AsyncBufRead + Unpin,
 {
+    read_diagnostic_line(reader, max_bytes, |_| {}).await
+}
+
+pub(crate) async fn read_diagnostic_line<R>(
+    reader: &mut R,
+    max_bytes: usize,
+    mut observe: impl FnMut(&[u8]),
+) -> std::io::Result<Option<String>>
+where
+    R: AsyncBufRead + Unpin,
+{
     let mut buf = Vec::new();
     let mut truncated = false;
     loop {
@@ -205,6 +216,7 @@ where
             }
         }
         let consumed = newline_pos.map_or(available.len(), |p| p + 1);
+        observe(&available[..consumed]);
         reader.consume(consumed);
         if newline_pos.is_some() {
             break;

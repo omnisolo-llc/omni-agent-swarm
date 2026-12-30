@@ -54,7 +54,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => return Err(e.into()),
     };
     validate_bind(&args.bind, token.as_deref(), args.allow_remote)?;
-    if token.is_none() {
+    let admin_token = read_optional_token("AGENT_SWARM_ADMIN_TOKEN")?;
+    let human_ui_token = read_optional_token("AGENT_SWARM_HUMAN_UI_TOKEN")?;
+    let tenant_tokens = read_tenant_tokens("AGENT_SWARM_TENANT_TOKENS_JSON")?;
+    if let Some(human) = &human_ui_token
+        && (Some(human) == token.as_ref() || Some(human) == admin_token.as_ref() || tenant_tokens.contains_key(human))
+    {
+        return Err("the human UI token must be distinct from other bearer tokens".into());
+    }
+    if token.is_none() && admin_token.is_none() && human_ui_token.is_none() && tenant_tokens.is_empty() {
         tracing::warn!("no bearer token configured; serving unauthenticated on loopback only");
     }
 
@@ -107,8 +115,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let admin_token = read_optional_token("AGENT_SWARM_ADMIN_TOKEN")?;
-    let tenant_tokens = read_tenant_tokens("AGENT_SWARM_TENANT_TOKENS_JSON")?;
     let allowed_hosts: Vec<String> = std::env::var("AGENT_SWARM_ALLOWED_HOSTS")
         .ok()
         .map(|raw| raw.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect())
@@ -116,6 +122,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let opts = agent_swarm_server::RouterOptions {
         admin_token: admin_token.map(Arc::from),
+        human_ui_token: human_ui_token.map(Arc::from),
         tenant_tokens,
         allowed_hosts,
         allow_remote_hosts: args.allow_remote,

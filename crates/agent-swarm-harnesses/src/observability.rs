@@ -13,6 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 /// discarding a malformed unclosed sequence.
 pub const MAX_OSC_PAYLOAD_BYTES: usize = 4096;
 
+// Treat child identifiers as untrusted diagnostics. Limit retained names to
+// 256 KiB per session and keep hibernation blocked if tracking overflows.
+const MAX_SUBAGENT_ID_BYTES: usize = 256;
+const MAX_NAMED_SUBAGENTS: usize = 1024;
+
 /// Normalized dual-channel attention state emitted by CLI hooks and OSC 7501.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -516,6 +521,7 @@ pub struct DualChannelObserver {
     last_channel: Option<ObservabilityChannel>,
     named_subagents: BTreeSet<String>,
     anonymous_subagents: usize,
+    tracking_overflow: bool,
     osc_parser: Osc7501Parser,
 }
 
@@ -534,6 +540,7 @@ impl DualChannelObserver {
             last_channel: None,
             named_subagents: BTreeSet::new(),
             anonymous_subagents: 0,
+            tracking_overflow: false,
             osc_parser: Osc7501Parser::new(),
         }
     }
@@ -553,7 +560,10 @@ impl DualChannelObserver {
     /// Current active child subagent count tracked from `SubagentStart`/`SubagentStop`.
     #[must_use]
     pub fn active_subagents(&self) -> usize {
-        self.named_subagents.len().saturating_add(self.anonymous_subagents)
+        self.named_subagents
+            .len()
+            .saturating_add(self.anonymous_subagents)
+            .saturating_add(usize::from(self.tracking_overflow))
     }
 
     /// Ingest one managed CLI lifecycle hook event.
@@ -567,7 +577,13 @@ impl DualChannelObserver {
             CliHookEvent::SubagentStart { subagent_id, .. } => {
                 match subagent_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(id) => {
-                        self.named_subagents.insert(id.to_owned());
+                        if id.len() > MAX_SUBAGENT_ID_BYTES
+                            || (self.named_subagents.len() == MAX_NAMED_SUBAGENTS && !self.named_subagents.contains(id))
+                        {
+                            self.tracking_overflow = true;
+                        } else {
+                            self.named_subagents.insert(id.to_owned());
+                        }
                     }
                     None => {
                         self.anonymous_subagents = self.anonymous_subagents.saturating_add(1);

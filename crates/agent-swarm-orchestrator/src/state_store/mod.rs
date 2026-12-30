@@ -443,27 +443,31 @@ impl OrchestratorStateStore {
     pub fn upsert_run(&self, run: &RunRecord) -> Result<()> {
         let meta = serde_json::to_string(&run.metadata).unwrap_or_else(|_| "{}".into());
         self.write(|tx| {
-            tx.execute(
-                "INSERT INTO runs (run_id, tenant_id, plan_id, coordinator_session_id, status, \
+            let changed = tx
+                .execute(
+                    "INSERT INTO runs (run_id, tenant_id, plan_id, coordinator_session_id, status, \
                  metadata_json, created_at_ms, updated_at_ms) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
                  ON CONFLICT(run_id) DO UPDATE SET \
                  tenant_id = excluded.tenant_id, plan_id = excluded.plan_id, \
                  coordinator_session_id = excluded.coordinator_session_id, \
                  status = excluded.status, metadata_json = excluded.metadata_json, \
-                 updated_at_ms = excluded.updated_at_ms",
-                params![
-                    run.run_id,
-                    run.tenant_id,
-                    run.plan_id,
-                    run.coordinator_session_id,
-                    run.status,
-                    meta,
-                    run.created_at_ms as i64,
-                    run.updated_at_ms as i64,
-                ],
-            )
-            .map_err(db_err)?;
+                 updated_at_ms = excluded.updated_at_ms WHERE runs.tenant_id IS excluded.tenant_id",
+                    params![
+                        run.run_id,
+                        run.tenant_id,
+                        run.plan_id,
+                        run.coordinator_session_id,
+                        run.status,
+                        meta,
+                        run.created_at_ms as i64,
+                        run.updated_at_ms as i64,
+                    ],
+                )
+                .map_err(db_err)?;
+            if changed == 0 {
+                return Err(SwarmError::InvalidRequest("run identifier unavailable".into()));
+            }
             Ok(())
         })
     }
@@ -675,6 +679,24 @@ impl OrchestratorStateStore {
     }
 
     // -------------------------------------------------------------- Sessions
+
+    pub(crate) fn record_session_close(
+        &self,
+        session_id: &str,
+        slot_id: &str,
+        fence: agent_swarm_core::FenceToken,
+        phase: SlotLifecyclePhase,
+    ) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE sessions SET lifecycle_phase = ?1, last_used_ms = ?2 \
+                 WHERE session_id = ?3 AND slot_id = ?4 AND fence = ?5",
+                params![phase.to_string(), now_ms() as i64, session_id, slot_id, fence.0 as i64],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+    }
 
     pub fn upsert_session(&self, row: &PersistedSessionRow) -> Result<()> {
         self.write(|tx| {

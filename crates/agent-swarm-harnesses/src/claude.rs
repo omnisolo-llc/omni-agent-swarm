@@ -420,6 +420,7 @@ impl AgentHarnessDriver for ClaudeCodeDriver {
 }
 
 struct ClaudeSession {
+    attention: crate::managed_attention::ManagedAttention,
     cfg: ClaudeCodeConfig,
     ctx: SessionContext,
     native_id: Option<String>,
@@ -432,7 +433,15 @@ impl ClaudeSession {
     fn new(cfg: ClaudeCodeConfig, ctx: SessionContext, native_id: Option<String>) -> Self {
         let redactor = ctx.effective_redactor(Some(&cfg.env));
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
-        Self { cfg, ctx, native_id, redactor, events, cancel: CancellationToken::new() }
+        Self {
+            attention: crate::managed_attention::ManagedAttention::default(),
+            cfg,
+            ctx,
+            native_id,
+            redactor,
+            events,
+            cancel: CancellationToken::new(),
+        }
     }
 
     fn spec(&self) -> Result<ProcessSpec> {
@@ -453,6 +462,14 @@ impl ClaudeSession {
 
 #[async_trait]
 impl LiveSession for ClaudeSession {
+    fn subscribe_exit(&self) -> Option<tokio::sync::watch::Receiver<Option<agent_swarm_core::LivenessProof>>> {
+        Some(self.attention.exit.subscribe())
+    }
+
+    fn subscribe_attention(&self) -> Option<tokio::sync::watch::Receiver<Option<crate::AttentionUpdate>>> {
+        Some(self.attention.subscribe())
+    }
+
     fn session_id(&self) -> &SessionId {
         &self.ctx.session_id
     }
@@ -478,6 +495,7 @@ impl LiveSession for ClaudeSession {
             &spec,
             text.to_owned(),
             JsonlTurnContext {
+                attention: &self.attention,
                 cancel: &cancel,
                 timeout_ms: self.cfg.turn_timeout_ms,
                 grace: Duration::from_millis(self.cfg.cancel_grace_ms),

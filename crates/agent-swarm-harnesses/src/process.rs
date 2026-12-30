@@ -58,6 +58,7 @@ pub struct ChildIo {
 #[derive(Debug)]
 pub struct ManagedChild {
     child: Child,
+    exit: Option<tokio::sync::watch::Sender<Option<agent_swarm_core::LivenessProof>>>,
     pgid: i32,
     guard: ZombieReaperGuard,
     child_guard: TrackedChildGuard,
@@ -70,11 +71,22 @@ impl ManagedChild {
     /// Spawn `spec` with a cleared environment in a new process group, writing
     /// any `guest_env_stdin` preamble before returning stdin/stdout handles.
     pub async fn spawn(spec: &ProcessSpec) -> Result<(Self, ChildIo)> {
+        Self::spawn_with_attention(spec, None).await
+    }
+
+    pub(crate) async fn spawn_with_attention(
+        spec: &ProcessSpec,
+        attention: Option<crate::managed_attention::ManagedAttention>,
+    ) -> Result<(Self, ChildIo)> {
         if spec.program.is_empty() {
             return Err(SwarmError::InvalidRequest("empty program".into()));
         }
         let stdin_env_payload =
             if spec.guest_env_stdin.is_empty() { None } else { Some(encode_guest_env_stdin(&spec.guest_env_stdin)?) };
+        let exit = attention.as_ref().map(|status| {
+            status.exit.send_replace(None);
+            status.exit.clone()
+        });
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
             .env_clear()
@@ -101,10 +113,20 @@ impl ManagedChild {
             let seq = Arc::clone(&stderr_seq);
             stderr_task = Some(tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr);
-                while let Ok(Some(line)) =
-                    crate::framing::read_bounded_lossy_line(&mut reader, crate::framing::DEFAULT_MAX_STDERR_LINE_BYTES)
-                        .await
+                while let Ok(Some(line)) = crate::framing::read_diagnostic_line(
+                    &mut reader,
+                    crate::framing::DEFAULT_MAX_STDERR_LINE_BYTES,
+                    |bytes| {
+                        if let Some(status) = &attention {
+                            status.terminal_bytes(bytes);
+                        }
+                    },
+                )
+                .await
                 {
+                    if let Some(status) = &attention {
+                        status.diagnostic(&line);
+                    }
                     let mut t = tail.lock();
                     if t.len() == STDERR_TAIL_LINES {
                         t.pop_front();
@@ -116,6 +138,7 @@ impl ManagedChild {
         }
         let managed = Self {
             child,
+            exit,
             pgid,
             guard: ZombieReaperGuard::new(pgid),
             child_guard: TrackedChildGuard::new(Some(pid)),
@@ -142,7 +165,30 @@ impl ManagedChild {
 
     /// `true` while the child has not exited.
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(status)) => {
+                self.record_exit(status);
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn record_exit(&mut self, status: std::process::ExitStatus) {
+        self.child_guard.disarm();
+        if let Some(tx) = self.exit.take() {
+            #[cfg(unix)]
+            let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+            #[cfg(not(unix))]
+            let signal = None;
+            tx.send_replace(Some(agent_swarm_core::LivenessProof::ExitConfirmed {
+                exit_code: status.code(),
+                signal,
+                source: "child_wait".into(),
+                observed_at_ms: agent_swarm_core::now_ms(),
+            }));
+        }
     }
 
     /// Last captured stderr lines.
@@ -181,7 +227,7 @@ impl ManagedChild {
     pub async fn wait_timeout(&mut self, timeout: Duration) -> Option<i32> {
         match tokio::time::timeout(timeout, self.child.wait()).await {
             Ok(Ok(status)) => {
-                self.child_guard.disarm();
+                self.record_exit(status);
                 Some(status.code().unwrap_or(-1))
             }
             _ => None,

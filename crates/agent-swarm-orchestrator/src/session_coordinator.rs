@@ -254,6 +254,34 @@ impl SessionCoordinator {
         })
     }
 
+    /// Bind exit evidence to the exact slot and generation that provided it.
+    pub(crate) fn record_session_close(
+        &self,
+        session_id: &SessionId,
+        slot_id: &str,
+        fence: FenceToken,
+        proof: Option<LivenessProof>,
+    ) -> Result<()> {
+        let phase = if proof.is_some() { SlotLifecyclePhase::Destroyed } else { SlotLifecyclePhase::StopUnknown };
+        for row in self.store.list_dispatches_for_session(session_id.as_str())? {
+            if row.lifecycle_phase == SlotLifecyclePhase::Destroyed
+                || row.slot_id != slot_id
+                || row.fence_token != fence.0
+            {
+                continue;
+            }
+            if let Some(exit) = &proof {
+                self.confirm_destroyed(&row.dispatch_id, exit.clone())?;
+            } else {
+                self.mark_stop_unknown(
+                    &row.dispatch_id,
+                    LivenessProof::Unverifiable { reason: "session closed without verified process exit".into() },
+                )?;
+            }
+        }
+        self.store.record_session_close(session_id.as_str(), slot_id, fence, phase)
+    }
+
     /// Confirm destruction of a dispatch's OS/container/MicroVM exit (`Destroyed`).
     /// Fails closed on silence, timeout, or `Unverifiable`.
     pub fn confirm_destroyed(&self, dispatch_id: &str, proof: LivenessProof) -> Result<DispatchSafetyState> {

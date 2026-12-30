@@ -229,7 +229,9 @@ impl PtyHost {
         ctrl.epoch = ctrl.epoch.saturating_add(1);
         ctrl.controller_id = new_controller_id.into();
         let new_epoch = ctrl.epoch;
-        let _ = self.epoch_tx.send(new_epoch);
+        // A controller may claim before any streams attach. Publish the new
+        // value even when no receiver is currently listening.
+        self.epoch_tx.send_replace(new_epoch);
         let ptys = self.list_ptys();
         Ok(ClaimedController { controller_id: ctrl.controller_id.clone(), controller_epoch: new_epoch, ptys })
     }
@@ -242,7 +244,7 @@ impl PtyHost {
         let _op = self.op_gate.read();
         self.verify_epoch(epoch)?;
         let pty = self.get_pty(pty_id)?;
-        Ok(pty.ring().subscribe_from(from_offset))
+        Ok(pty.ring().subscribe_from(from_offset).bind_controller(epoch, self.subscribe_epoch()))
     }
 
     /// Terminate and remove a single PTY.

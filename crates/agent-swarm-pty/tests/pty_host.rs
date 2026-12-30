@@ -161,6 +161,58 @@ async fn cmd_fenced_write_rejects_after_foreground_agent_exits_to_shell() {
 }
 
 #[tokio::test]
+async fn first_socket_reader_after_an_unobserved_claim_can_replay_the_session() {
+    let host = Arc::new(PtyHost::new("ctrl-v1"));
+    let cfg = PtySpawnConfig::new("/bin/sh", ["-c", "printf READY"]);
+    let pty = host.spawn_pty(host.controller_epoch(), &cfg).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("reattach.sock");
+    let server = PtySocketServer::bind(&sock, Arc::clone(&host), Duration::from_millis(200), TakeoverMode::ClaimIfDead)
+        .await
+        .unwrap();
+
+    let mut client = PtySocketClient::connect(&sock).await.unwrap();
+    let manifest = client.prepare_handover().await.unwrap();
+    let claimed = client.claim_controller(&manifest.handover_token, "ctrl-v2").await.unwrap();
+    assert_eq!(*host.subscribe_epoch().borrow(), claimed.controller_epoch);
+    client.begin_resume_stream(claimed.controller_epoch, pty.pty_id, 0).await.unwrap();
+    let mut output = Vec::new();
+    while let Some(chunk) =
+        tokio::time::timeout(Duration::from_secs(3), client.next_stream_chunk()).await.unwrap().unwrap()
+    {
+        assert_eq!(chunk.start_offset, output.len() as u64);
+        assert_eq!(chunk.dropped_bytes, 0);
+        output.extend_from_slice(&chunk.data);
+    }
+    assert_eq!(output, b"READY");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn claim_stops_direct_readers_during_both_live_wait_and_buffered_replay() {
+    let host = PtyHost::new("ctrl-v1");
+    let epoch = host.controller_epoch();
+    let cfg = PtySpawnConfig::new("/bin/sh", ["-c", "printf READY; read -r line"]);
+    let pty_id = host.spawn_pty(epoch, &cfg).unwrap().pty_id;
+    wait_for_output_containing(&host, pty_id, "READY", Duration::from_secs(3)).await;
+    let mut replay = host.resume_stream(epoch, pty_id, 0).unwrap();
+    let mut live = host.resume_stream(epoch, pty_id, 5).unwrap();
+    let manifest = host.prepare_handover().unwrap();
+    // Poll the live reader into its blocked state before changing ownership.
+    let (blocked, claimed) = tokio::join!(
+        biased;
+        tokio::time::timeout(Duration::from_secs(2), live.next_chunk()),
+        async { host.claim_controller(&manifest.handover_token, "ctrl-v2").unwrap() },
+    );
+    assert!(blocked.expect("handover must wake a blocked reader").is_none());
+    assert!(replay.next_chunk().await.is_none());
+    assert_eq!(replay.cursor(), 0);
+    let mut current = host.resume_stream(claimed.controller_epoch, pty_id, 0).unwrap();
+    assert_eq!(current.next_chunk().await.unwrap().data, b"READY");
+    host.terminate_all();
+}
+
+#[tokio::test]
 async fn live_daemon_handover_streams_with_zero_byte_loss_and_fences_old_controller() {
     let host = Arc::new(PtyHost::new("daemon-v1"));
     let epoch1 = host.controller_epoch();

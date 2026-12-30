@@ -69,6 +69,8 @@ pub struct HibernationCandidate {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum HibernationBlockReason {
+    /// A required source of session state could not be read.
+    StateUnavailable,
     /// Session is still working or waiting on human action.
     NotIdleDone { state: SessionAttentionState },
     /// One or more UI / SSE viewers are attached.
@@ -134,7 +136,7 @@ pub fn validate_resume_handle(handle: &str) -> Result<()> {
     if handle.starts_with('-') {
         return Err(SwarmError::InvalidRequest("resume handle must not start with `-`".into()));
     }
-    if handle.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+    if handle.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(SwarmError::InvalidRequest("resume handle must not contain whitespace or control bytes".into()));
     }
     Ok(())
@@ -186,7 +188,12 @@ pub fn evaluate_hibernation(
 
     let wake_strategy = match valid_handle {
         Some(handle) => Some(WakeStrategy::NativeResume { handle }),
-        None if candidate.has_capsule && (policy.allow_capsule_fallback || !policy.require_resume_handle) => {
+        // A malformed supplied handle fails validation on wake even when
+        // a capsule is present. Keep the live session in that case.
+        None if candidate.native_handle.is_none()
+            && candidate.has_capsule
+            && (policy.allow_capsule_fallback || !policy.require_resume_handle) =>
+        {
             Some(WakeStrategy::CapsuleImport)
         }
         None => {
@@ -404,6 +411,20 @@ mod tests {
         assert!(build_resume_cli_args(&HarnessKind::ClaudeCode, "--malicious").is_err());
         assert!(build_resume_cli_args(&HarnessKind::ClaudeCode, "has space").is_err());
         assert!(build_resume_cli_args(&HarnessKind::DirectApi, "id").is_err());
+    }
+
+    #[test]
+    fn malformed_handle_cannot_hibernate_a_session_that_will_fail_to_wake() {
+        let policy = HibernationPolicy { idle_ttl_ms: 0, ..Default::default() };
+        for handle in ["--option", "", "two words", "two\u{00a0}words", "id\u{0080}control"] {
+            let mut candidate = idle_candidate();
+            candidate.native_handle = Some(handle.to_owned());
+            assert!(build_resume_cli_args(&candidate.harness, handle).is_err());
+            assert_eq!(
+                evaluate_hibernation(&policy, &candidate, 2_000),
+                HibernationDecision::Ineligible { reasons: vec![HibernationBlockReason::MissingResumeHandle] },
+            );
+        }
     }
 
     #[test]

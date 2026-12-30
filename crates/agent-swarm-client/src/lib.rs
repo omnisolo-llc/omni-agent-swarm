@@ -14,8 +14,10 @@ use agent_swarm_proto::{
 };
 
 pub mod ai;
+mod events;
 pub use ai::{AiCallRequest, AiCallResponse, DEFAULT_AI_CALL_TIMEOUT, default_harness_order, parse_harness_order};
 use bytes::Bytes;
+pub use events::SwarmEventStream;
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST};
 use hyper::{Method, Request, Uri};
@@ -527,6 +529,41 @@ impl AgentSwarmClient {
         Ok(HealthzResponse { status: status_str, version })
     }
 
+    fn rpc_request(&self, uri: Uri, body: Bytes) -> Result<Request<Full<Bytes>>, SwarmClientError> {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(HOST, &self.host_header)
+            .header(CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
+            .header(ACCEPT, PROTOBUF_CONTENT_TYPE);
+        if let Some(ref token) = self.bearer_token {
+            builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        builder.body(Full::new(body)).map_err(|e| SwarmClientError::InvalidEndpoint(e.to_string()))
+    }
+
+    fn rpc_error(status: hyper::StatusCode, headers: &hyper::HeaderMap, raw: &[u8]) -> SwarmClientError {
+        let is_pb = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|ct| {
+            ct.to_ascii_lowercase().starts_with(PROTOBUF_CONTENT_TYPE)
+                || ct.to_ascii_lowercase().starts_with("application/protobuf")
+        });
+
+        if is_pb {
+            if let Ok(api_err) = pb::ApiError::decode(raw) {
+                return SwarmClientError::HttpStatus {
+                    status: status.as_u16(),
+                    code: api_err.code,
+                    message: api_err.message,
+                };
+            }
+        }
+        SwarmClientError::HttpStatus {
+            status: status.as_u16(),
+            code: "HTTP_ERROR".into(),
+            message: String::from_utf8_lossy(raw).into_owned(),
+        }
+    }
+
     async fn call_rpc_with_timeout<Req, Resp>(
         &self,
         rpc_path: &str,
@@ -542,46 +579,14 @@ impl AgentSwarmClient {
         let body_bytes = Bytes::from(request.encode_to_vec());
         let (status, headers, raw) = self
             .send_pinned(
-                || {
-                    let mut builder = Request::builder()
-                        .method(Method::POST)
-                        .uri(uri.clone())
-                        .header(HOST, &self.host_header)
-                        .header(CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
-                        .header(ACCEPT, PROTOBUF_CONTENT_TYPE);
-                    if let Some(ref token) = self.bearer_token {
-                        builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
-                    }
-                    builder
-                        .body(Full::new(body_bytes.clone()))
-                        .map_err(|e| SwarmClientError::InvalidEndpoint(e.to_string()))
-                },
+                || self.rpc_request(uri.clone(), body_bytes.clone()),
                 timeout,
                 is_idempotent_rpc_path(rpc_path),
             )
             .await?;
-        let is_pb = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|ct| {
-            ct.to_ascii_lowercase().starts_with(PROTOBUF_CONTENT_TYPE)
-                || ct.to_ascii_lowercase().starts_with("application/protobuf")
-        });
-
         if !status.is_success() {
-            if is_pb {
-                if let Ok(api_err) = pb::ApiError::decode(raw.as_ref()) {
-                    return Err(SwarmClientError::HttpStatus {
-                        status: status.as_u16(),
-                        code: api_err.code,
-                        message: api_err.message,
-                    });
-                }
-            }
-            return Err(SwarmClientError::HttpStatus {
-                status: status.as_u16(),
-                code: "HTTP_ERROR".into(),
-                message: String::from_utf8_lossy(&raw).into_owned(),
-            });
+            return Err(Self::rpc_error(status, &headers, &raw));
         }
-
         Resp::decode(raw.as_ref()).map_err(|e| SwarmClientError::Decode(format!("{rpc_path}: {e}")))
     }
 
@@ -676,6 +681,27 @@ impl AgentSwarmClient {
     /// Plan an Orchestrator Mode workflow pipeline via Protobuf RPC.
     pub async fn plan_workflow(&self, executor_count: u32) -> Result<pb::JsonPayloadResponse, SwarmClientError> {
         self.call_rpc(rpc_paths::PLAN_WORKFLOW, &pb::PlanWorkflowRequest { executor_count }).await
+    }
+
+    /// Replace live plan quota buckets and return their utilization (admin only).
+    pub async fn update_buckets(
+        &self,
+        req: &pb::UpdateBucketsRequest,
+    ) -> Result<pb::JsonPayloadResponse, SwarmClientError> {
+        self.call_rpc(rpc_paths::UPDATE_BUCKETS, req).await
+    }
+
+    /// Evaluate the quota scheduler using the daemon clock (admin only).
+    pub async fn scheduler_tick(&self) -> Result<pb::JsonPayloadResponse, SwarmClientError> {
+        self.call_rpc(rpc_paths::SCHEDULER_TICK, &pb::SchedulerTickRequest {}).await
+    }
+
+    /// Apply a recovery probe's tagged JSON evaluation (admin only).
+    pub async fn record_probe_result(
+        &self,
+        req: &pb::RecordProbeResultRequest,
+    ) -> Result<pb::JsonPayloadResponse, SwarmClientError> {
+        self.call_rpc(rpc_paths::RECORD_PROBE_RESULT, req).await
     }
 
     /// Create a durable multi-agent run.

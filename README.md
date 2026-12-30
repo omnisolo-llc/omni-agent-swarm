@@ -284,6 +284,14 @@ Every route above also has a canonical binary Protobuf RPC under
 `/agent_swarm.v1.AgentSwarmService/*` governed by the compile-time declarative
 caller-admission matrix (`RPC_ADMISSION_MATRIX`).
 
+Set `AGENT_SWARM_ADMIN_TOKEN` for quota mutations. Set a distinct
+`AGENT_SWARM_HUMAN_UI_TOKEN` to reserve permission nonces and approvals for
+the human client. With no separate human token the admin retains this role.
+Send probe results as a tagged object such as `{"outcome":"quota_available"}`
+in JSON, or its JSON encoding in the Protobuf `evaluation` string. The Rust
+client's `stream_events(&task_id, after_seq)` returns a subscription whose
+`next_event()` reads one bounded frame at a time.
+
 Errors are `{"error": {"code", "message"}}` with a matching HTTP status, e.g.
 `TASK_NOT_FOUND`/`SESSION_NOT_FOUND` 404, `STALE_FENCE`/`SESSION_BUSY` 409,
 `RESOURCE_EXHAUSTED`/`QUEUE_FULL` 429, `BUDGET_EXCEEDED` 402,

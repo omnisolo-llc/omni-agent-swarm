@@ -264,7 +264,10 @@ impl AcpV1Driver {
             guest_env_stdin: BTreeMap::new(),
             cwd: Some(ctx.workdir.clone()),
         })?;
-        let (child, io) = ManagedChild::spawn(&spec).await.map_err(|e| scrub_error(&redactor, e))?;
+        let attention = crate::managed_attention::ManagedAttention::default();
+        let (child, io) = ManagedChild::spawn_with_attention(&spec, Some(attention.clone()))
+            .await
+            .map_err(|e| scrub_error(&redactor, e))?;
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let rpc = Arc::new(
             RpcPeer::new(io.stdin, events, permission_hook, ctx.session_id.clone(), redactor.clone())
@@ -272,6 +275,7 @@ impl AcpV1Driver {
         );
         let reader = tokio::spawn(reader_loop(Arc::clone(&rpc), io.stdout));
         let mut session = AcpSession {
+            attention,
             kind: self.kind.clone(),
             cfg: self.cfg.clone(),
             ctx,
@@ -1202,6 +1206,7 @@ fn parse_acp_usage(value: Option<&Value>) -> Option<Usage> {
 }
 
 struct AcpSession {
+    attention: crate::managed_attention::ManagedAttention,
     kind: HarnessKind,
     cfg: AcpV1Config,
     ctx: SessionContext,
@@ -1333,6 +1338,14 @@ enum TurnEnd {
 
 #[async_trait]
 impl LiveSession for AcpSession {
+    fn subscribe_exit(&self) -> Option<tokio::sync::watch::Receiver<Option<agent_swarm_core::LivenessProof>>> {
+        Some(self.attention.exit.subscribe())
+    }
+
+    fn subscribe_attention(&self) -> Option<tokio::sync::watch::Receiver<Option<crate::AttentionUpdate>>> {
+        Some(self.attention.subscribe())
+    }
+
     fn session_id(&self) -> &SessionId {
         &self.ctx.session_id
     }

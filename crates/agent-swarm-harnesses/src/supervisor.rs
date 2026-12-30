@@ -62,6 +62,8 @@ struct Slot {
 pub struct SessionSupervisor {
     session_id: SessionId,
     kind: HarnessKind,
+    exit: Option<tokio::sync::watch::Receiver<Option<agent_swarm_core::LivenessProof>>>,
+    attention: Mutex<Option<tokio::sync::watch::Receiver<Option<crate::AttentionUpdate>>>>,
     slot: tokio::sync::Mutex<Option<Slot>>,
     ring: Mutex<Ring>,
     tx: broadcast::Sender<SupervisedEvent>,
@@ -90,6 +92,8 @@ impl SessionSupervisor {
         Self {
             session_id,
             kind,
+            attention: Mutex::new(session.subscribe_attention()),
+            exit: session.subscribe_exit(),
             slot: tokio::sync::Mutex::new(Some(Slot { session, rx })),
             ring: Mutex::new(Ring {
                 buf: VecDeque::with_capacity(replay_capacity),
@@ -175,6 +179,13 @@ impl SessionSupervisor {
     #[must_use]
     pub fn active_subscribers(&self) -> usize {
         self.tx.receiver_count()
+    }
+
+    /// Latest managed hook or terminal observation. No observation is
+    /// available before the first recognized status or after session teardown.
+    #[must_use]
+    pub fn observed_attention(&self) -> Option<crate::AttentionUpdate> {
+        self.attention.lock().as_ref()?.borrow().clone()
     }
 
     /// Native CLI/ACP resume handle if the session is currently idle and exposes one.
@@ -322,10 +333,17 @@ impl SessionSupervisor {
         self.transcript.lock().clone()
     }
 
+    /// Last observed child exit. Remains readable after close, and resets on the next launch.
+    #[must_use]
+    pub fn confirmed_exit(&self) -> Option<agent_swarm_core::LivenessProof> {
+        self.exit.as_ref()?.borrow().clone().filter(agent_swarm_core::LivenessProof::proves_destroyed)
+    }
+
     /// Close the session (graceful, then forced) and reap its process group.
     pub async fn close(&self) -> Result<()> {
         self.cancel();
         let slot = self.slot.lock().await.take();
+        self.attention.lock().take();
         match slot {
             Some(slot) => slot.session.close().await,
             None => Ok(()),

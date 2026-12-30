@@ -4,10 +4,11 @@
 //! Bounded offset-indexed per-PTY ring buffer supporting zero-loss live stream
 //! replay and handover.
 
+use crate::PtyError;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 /// Default bounded per-PTY ring buffer capacity (2 MiB).
 pub const DEFAULT_RING_CAPACITY_BYTES: usize = 2 * 1024 * 1024;
@@ -124,7 +125,7 @@ impl PtyRingBuffer {
     /// Create an async stream reader starting at exact byte offset `from_offset`.
     #[must_use]
     pub fn subscribe_from(&self, from_offset: u64) -> PtyStreamReader {
-        PtyStreamReader { ring: self.clone(), cursor: from_offset }
+        PtyStreamReader { ring: self.clone(), cursor: from_offset, controller: None }
     }
 
     fn read_locked(st: &RingState, requested: u64) -> StreamChunk {
@@ -161,17 +162,29 @@ impl PtyRingBuffer {
 pub struct PtyStreamReader {
     ring: PtyRingBuffer,
     cursor: u64,
+    controller: Option<(u64, watch::Receiver<u64>)>,
 }
 
 impl PtyStreamReader {
+    pub(crate) fn bind_controller(mut self, epoch: u64, receiver: watch::Receiver<u64>) -> Self {
+        self.controller = Some((epoch, receiver));
+        self
+    }
+
+    pub(crate) fn stale_controller(&self) -> Option<PtyError> {
+        let (epoch, receiver) = self.controller.as_ref()?;
+        let current = *receiver.borrow();
+        (current != *epoch).then_some(PtyError::StaleControllerEpoch { expected: current, got: *epoch })
+    }
+
     /// Current stream cursor (next byte offset to read).
     #[must_use]
     pub fn cursor(&self) -> u64 {
         self.cursor
     }
 
-    /// Read the next non-empty chunk, or `None` once all buffered bytes have
-    /// been drained and the PTY stream has reached EOF.
+    /// Read the next non-empty chunk. Returns `None` at EOF or immediately
+    /// when the reader's controller loses ownership, even during replay.
     pub async fn next_chunk(&mut self) -> Option<StreamChunk> {
         loop {
             // Register notification BEFORE inspecting the ring under lock so a
@@ -186,6 +199,9 @@ impl PtyStreamReader {
                 (chunk, st.closed)
             };
 
+            if self.stale_controller().is_some() {
+                return None;
+            }
             if !chunk.data.is_empty() || chunk.dropped_bytes > 0 {
                 self.cursor = chunk.end_offset;
                 return Some(chunk);
@@ -193,7 +209,14 @@ impl PtyStreamReader {
             if closed {
                 return None;
             }
-            notified.await;
+            if let Some((_, receiver)) = &mut self.controller {
+                tokio::select! {
+                    _ = receiver.changed() => return None,
+                    () = notified => {}
+                }
+            } else {
+                notified.await;
+            }
         }
     }
 }
