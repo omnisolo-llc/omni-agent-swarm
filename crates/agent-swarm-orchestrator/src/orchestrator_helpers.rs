@@ -7,6 +7,7 @@ use agent_swarm_core::{
     FenceToken, IsolationMode, QueuedMessageDelivery, SessionCapsule, SessionId, SlotId, SwarmError, TaskRequest,
     WorkspaceIsolation, now_ms,
 };
+use agent_swarm_harnesses::direct_api::META_USER_PROMPT;
 use agent_swarm_quota::{AuthPool, QuotaFrame, QuotaFrameParser, Reservation, SlotLease, UsageLedger};
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -41,6 +42,31 @@ pub(crate) fn compose_prompt_with_queued_messages<'a>(
         out.push_str(prompt);
     }
     Cow::Owned(out)
+}
+
+/// Apply drained steering / follow-up messages to both `req.prompt` and any
+/// explicit `META_USER_PROMPT` metadata (used by `DirectApiDriver` on Turn 1 of
+/// fresh, rehydrated, or rotated sessions so `call_ai` never drops steering).
+pub(crate) fn apply_queued_messages_to_request<'a>(
+    req: &'a TaskRequest,
+    queued: &[QueuedSessionMessage],
+) -> (Cow<'a, TaskRequest>, Cow<'a, str>) {
+    let effective_prompt = compose_prompt_with_queued_messages(&req.prompt, queued);
+    if matches!(effective_prompt, Cow::Borrowed(_)) {
+        return (Cow::Borrowed(req), effective_prompt);
+    }
+    let effective_req = match req.metadata.get(META_USER_PROMPT).map(String::as_str).filter(|s| !s.trim().is_empty()) {
+        Some(raw_user) => {
+            let mut cloned = req.clone();
+            cloned.metadata.insert(
+                META_USER_PROMPT.to_owned(),
+                compose_prompt_with_queued_messages(raw_user, queued).into_owned(),
+            );
+            Cow::Owned(cloned)
+        }
+        None => Cow::Borrowed(req),
+    };
+    (effective_req, effective_prompt)
 }
 
 /// Build the failover routing decision used when a reused session's credential is unavailable.
