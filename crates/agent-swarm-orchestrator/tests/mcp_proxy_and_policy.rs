@@ -516,3 +516,48 @@ for raw in sys.stdin:
     // Leak redaction already asserted above via `parsed["leaked"] == REDACTED`.
     orch.shutdown(Duration::from_secs(2)).await;
 }
+
+#[tokio::test]
+async fn mcp_proxy_bind_on_addr_binds_explicit_socket_forwards_and_tears_down() {
+    let (up_addr, up_state) = spawn_upstream().await;
+    let mut policy = agent_swarm_sandbox::EgressPolicy::with_defaults();
+    policy.allow_private = vec!["127.0.0.1/32".parse().unwrap()];
+
+    let bind_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    let hub = McpProxyHub::bind_on_addr_with_policy(&tokio::runtime::Handle::current(), bind_addr, policy).unwrap();
+    assert_eq!(hub.listen_addr().ip(), bind_addr.ip());
+    assert_ne!(hub.listen_addr().port(), 0);
+
+    let mut pinned = BTreeMap::new();
+    pinned.insert("Authorization".into(), "Bearer explicit-bind-token".into());
+    let (urls, guard) = hub
+        .register_routes(
+            &SessionId::new("ses-explicit-bind"),
+            &[("travel".into(), format!("http://{up_addr}/api/travel/mcp"), pinned)],
+        )
+        .unwrap();
+    let proxy_url = urls["travel"].clone();
+    assert!(proxy_url.starts_with(&format!("http://{}/mcp/", hub.listen_addr())));
+
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().build().unwrap();
+    let resp = client
+        .post(&proxy_url)
+        .header("Content-Type", "application/json")
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["method"], "tools/list");
+    {
+        let cap = up_state.captured.lock();
+        assert_eq!(cap.len(), 1);
+        assert!(cap[0].headers.iter().any(|(k, v)| k == "authorization" && v == "Bearer explicit-bind-token"));
+    }
+
+    drop(guard);
+    assert_eq!(hub.active_route_count(), 0);
+    assert_eq!(client.post(&proxy_url).body("{}").send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    hub.shutdown();
+}
