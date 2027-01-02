@@ -177,8 +177,19 @@ impl McpProxyHub {
         handle: &tokio::runtime::Handle,
         policy: agent_swarm_sandbox::EgressPolicy,
     ) -> Result<Arc<Self>> {
-        let std_listener = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-            .map_err(|e| SwarmError::Sandbox(format!("failed to bind MCP loopback proxy: {e}")))?;
+        Self::bind_on_addr_with_policy(handle, SocketAddr::from(([127, 0, 0, 1], 0)), policy)
+    }
+
+    /// Sync-friendly wrapper binding on an explicit local interface (e.g. a
+    /// container bridge gateway IP when Sentinel listens on that bridge) with an
+    /// explicit [`agent_swarm_sandbox::EgressPolicy`].
+    pub fn bind_on_addr_with_policy(
+        handle: &tokio::runtime::Handle,
+        bind_addr: SocketAddr,
+        policy: agent_swarm_sandbox::EgressPolicy,
+    ) -> Result<Arc<Self>> {
+        let std_listener = std::net::TcpListener::bind(bind_addr)
+            .map_err(|e| SwarmError::Sandbox(format!("failed to bind MCP loopback proxy on {bind_addr}: {e}")))?;
         std_listener
             .set_nonblocking(true)
             .map_err(|e| SwarmError::Sandbox(format!("failed to set MCP loopback socket nonblocking: {e}")))?;

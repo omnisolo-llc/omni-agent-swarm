@@ -308,7 +308,13 @@ impl SwarmOrchestratorBuilder {
         initial_secrets.extend(sentinel_secrets.iter().cloned());
         initial_secrets.extend(default_mcp_secrets.iter().cloned());
         let initial_redactor = LeakRedactor::new(initial_secrets);
-        let mcp_proxy = McpProxyHub::bind_on_with_policy(&tokio::runtime::Handle::current(), mcp_policy)?;
+        let mcp_bind_addr = if cfg.sentinel.enabled && !cfg.sentinel.listen.ip().is_unspecified() {
+            std::net::SocketAddr::new(cfg.sentinel.listen.ip(), 0)
+        } else {
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0))
+        };
+        let mcp_proxy =
+            McpProxyHub::bind_on_addr_with_policy(&tokio::runtime::Handle::current(), mcp_bind_addr, mcp_policy)?;
         let ledger = self.ledger.unwrap_or_else(|| Arc::new(UsageLedger::new()));
 
         let state_store = match cfg.state_dir.as_ref() {

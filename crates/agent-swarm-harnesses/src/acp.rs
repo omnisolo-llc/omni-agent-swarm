@@ -1201,8 +1201,30 @@ fn parse_acp_usage(value: Option<&Value>) -> Option<Usage> {
             "cachedInputTokens",
             "cached_input_tokens",
         ]),
-        cost_micro_usd: 0,
+        cost_micro_usd: pick(&["costMicroUsd", "cost_micro_usd"]),
     })
+}
+
+/// Parse an optional execution provenance object (camelCase or snake_case keys).
+fn parse_acp_provenance(value: Option<&Value>) -> Option<agent_swarm_core::ExecutionProvenance> {
+    let obj = value?.as_object()?;
+    let pick_str = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let pick_bool = |keys: &[&str]| keys.iter().find_map(|k| obj.get(*k).and_then(Value::as_bool)).unwrap_or(false);
+    let prov = agent_swarm_core::ExecutionProvenance {
+        provider_used: pick_str(&["providerUsed", "provider_used"]),
+        model_used: pick_str(&["modelUsed", "model_used"]),
+        gateway_cache_hit: pick_bool(&["gatewayCacheHit", "gateway_cache_hit"]),
+        gateway_cache_status: pick_str(&["gatewayCacheStatus", "gateway_cache_status"]),
+        fallback_reason: pick_str(&["fallbackReason", "fallback_reason"]),
+        free_quota_exhausted: pick_bool(&["freeQuotaExhausted", "free_quota_exhausted"]),
+    };
+    if prov.is_empty() { None } else { Some(prov) }
 }
 
 struct AcpSession {
@@ -1283,6 +1305,17 @@ impl AcpSession {
                 *self.rpc.acp_session_id.lock() = Some(id.to_owned());
                 self.acp_session_id = id.to_owned();
             }
+        }
+        if let Some(wanted_model) = self.ctx.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            self.rpc
+                .call(
+                    "session/set_model",
+                    json!({
+                        "sessionId": self.acp_session_id,
+                        "modelId": wanted_model,
+                    }),
+                )
+                .await?;
         }
         Ok(())
     }
@@ -1441,6 +1474,7 @@ impl LiveSession for AcpSession {
                 if let Some(usage) = usage {
                     self.rpc.emit(SwarmEventKind::UsageUpdate { usage });
                 }
+                let provenance = parse_acp_provenance(result.get("provenance"));
                 Ok(TurnOutcome {
                     text: finished.text,
                     stop_reason,
@@ -1448,7 +1482,7 @@ impl LiveSession for AcpSession {
                     tool_calls_count: finished.tool_calls_count,
                     tool_names: finished.tool_names,
                     web_searches_count: finished.web_searches_count,
-                    provenance: None,
+                    provenance,
                 })
             }
             TurnEnd::Reply(Ok(Err(err))) => {

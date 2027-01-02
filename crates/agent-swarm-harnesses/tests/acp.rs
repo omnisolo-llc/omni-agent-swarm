@@ -971,3 +971,71 @@ fn acp_driver_session_read_roots_merges_and_expands_subpaths() {
         vec!["/opt/skills", "/opt/shared", "/opt/task-extra", "/var/lib/auth/slot-1/outputs"]
     );
 }
+
+#[tokio::test]
+async fn acp_driver_sets_model_and_parses_cost_and_provenance() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = dir.path().join("acp_probe.mjs");
+    std::fs::write(
+        &script_path,
+        r#"#!/usr/bin/env node
+import readline from "node:readline";
+let selectedModel = "";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }) + "\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-prov-1" } }) + "\n");
+  } else if (msg.method === "session/set_model") {
+    selectedModel = String(msg.params?.modelId ?? "");
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true } }) + "\n");
+  } else if (msg.method === "session/prompt") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "acp-prov-1",
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify({ model: selectedModel }) } }
+      }
+    }) + "\n");
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        stopReason: "end_turn",
+        usage: { inputTokens: 120, outputTokens: 30, cachedInputTokens: 10, costMicroUsd: 210 },
+        provenance: { providerUsed: "llmapi", modelUsed: selectedModel }
+      }
+    }) + "\n");
+  }
+});
+"#,
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).unwrap();
+
+    let cfg = AcpV1Config::new(script_path.to_string_lossy().into_owned(), std::iter::empty::<String>());
+    let driver = AcpV1Driver::new(cfg);
+    let mut c = SessionContext::new(SessionId::random(), dir.path())
+        .with_env("PATH", std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into()));
+    c.model = Some("gpt-6.1-terra".into());
+
+    let mut s = driver.start_session(c).await.unwrap();
+    let out = s.prompt("check").await.unwrap();
+    assert_eq!(out.text, r#"{"model":"gpt-6.1-terra"}"#);
+    assert_eq!(out.usage.input_tokens, 120);
+    assert_eq!(out.usage.output_tokens, 30);
+    assert_eq!(out.usage.cached_input_tokens, 10);
+    assert_eq!(out.usage.cost_micro_usd, 210);
+    let prov = out.provenance.expect("expected provenance from ACP reply");
+    assert_eq!(prov.provider_used.as_deref(), Some("llmapi"));
+    assert_eq!(prov.model_used.as_deref(), Some("gpt-6.1-terra"));
+    s.close().await.unwrap();
+}
